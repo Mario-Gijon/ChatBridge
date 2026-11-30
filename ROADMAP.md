@@ -14,9 +14,9 @@ Validar la configuración TOML local y completar un ciclo simulado de mensajes p
 
 Implementar Codex CLI con subprocess asíncrono de Python, entrada multilínea por stdin, eventos JSONL, respuesta final completa y continuación por identificador. Preservar el modelo y razonamiento configurados; tratar errores, permisos y límites sin reintentos que cambien de modelo. Añadir pruebas con CLI falso y una consulta real opcional de solo lectura con confirmación explícita. **Completado.**
 
-## Hito 03 — Supervisor autorizado
+## Hito 03 — Validación de Codex y viabilidad del supervisor
 
-Evaluar e implementar un adaptador intercambiable solo si existe una interfaz documentada y autorizada por el proveedor que no exponga sesiones del navegador ni requiera facturación adicional.
+**Completado con bloqueo documentado.** El adaptador local confirma el modo de autenticación, bloquea proveedores no verificados y conserva IDs de conversación en fallos. La vía oficial más cercana para un supervisor usa el uso del plan de ChatGPT mediante SIWC; para Plus comparte el límite de cinco horas y no accede a conversaciones normales. Por ello, el supervisor permanece simulado. Véase [docs/HITO-03.md](docs/HITO-03.md).
 
 ## Hito 04 — Ciclo y controles
 

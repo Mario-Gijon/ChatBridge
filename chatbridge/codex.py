@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from enum import Enum
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import sys
+import subprocess
 import tempfile
 import tomllib
-from typing import Any
+from typing import Any, Callable, Mapping
 
 from .config import ChatBridgeConfig
 
@@ -64,6 +67,22 @@ class CodexWorkspaceError(CodexError):
     pass
 
 
+class CodexConfigurationError(CodexError):
+    pass
+
+
+class CodexSessionMismatchError(CodexError):
+    pass
+
+
+class CodexAuthMode(Enum):
+    CHATGPT = "chatgpt"
+    API_KEY = "api_key"
+    ALTERNATE_PROVIDER = "alternate_provider"
+    NOT_AUTHENTICATED = "not_authenticated"
+    UNKNOWN = "unknown"
+
+
 _ACTIVE_SESSIONS: set[str] = set()
 
 
@@ -93,6 +112,9 @@ def build_command(
 ) -> list[str]:
     """Construye argumentos sin shell y sin seleccionar una sesión implícita."""
     command = [executable, "exec", "--cd", str(working_directory)]
+    if read_only_test:
+        # Codex documents --sandbox before the resume subcommand.
+        command.extend(("--sandbox", "read-only"))
     if session_id:
         command.append("resume")
     command.extend(("--json", "--output-last-message", str(output_file)))
@@ -100,8 +122,6 @@ def build_command(
         command.extend(("--model", model))
     if reasoning_effort:
         command.extend(("--config", f"model_reasoning_effort={json.dumps(reasoning_effort)}"))
-    if read_only_test:
-        command.extend(("--sandbox", "read-only", "--ephemeral"))
     if session_id:
         command.extend((session_id, "-"))
     else:
@@ -112,9 +132,9 @@ def build_command(
 class CodexDeveloper:
     """Implementa ``Developer.respond(prompt)`` mediante ``codex exec``.
 
-    ``read_only_test`` se reserva al comando de comprobación real: limita Codex
-    a solo lectura y no persiste el hilo. La ejecución normal hereda sandbox,
-    aprobaciones y demás opciones del CLI.
+    ``read_only_test`` limita el comando de comprobación real a solo lectura;
+    conserva el hilo en el almacén local de Codex para poder reanudarlo. La
+    ejecución normal hereda sandbox, aprobaciones y demás opciones del CLI.
     """
 
     def __init__(
@@ -161,10 +181,24 @@ class CodexDeveloper:
                 _ACTIVE_SESSIONS.discard(session_key)
 
     async def _execute(self, prompt: str) -> str:
-        cwd, _repositories = validate_workspace(self.config)
+        cwd, repositories = validate_workspace(self.config)
         executable = shutil.which(self.executable)
         if executable is None:
             raise CodexNotInstalledError("No se encontró Codex CLI en PATH")
+        auth_mode = detect_codex_auth_mode(
+            executable,
+            working_directory=cwd,
+            authorized_repositories=repositories,
+        )
+        if auth_mode is not CodexAuthMode.CHATGPT:
+            raise CodexAuthenticationError(
+                "No se confirmó autenticación mediante ChatGPT; se bloqueó la ejecución para evitar otra modalidad de consumo"
+            )
+        model, effort = effective_cli_settings(self.config, working_directory=cwd)
+        if model is None or effort is None:
+            raise CodexConfigurationError(
+                "No se pudieron confirmar el modelo y el razonamiento efectivos del CLI"
+            )
 
         # Un directorio nuevo por llamada evita leer accidentalmente un resultado viejo.
         with tempfile.TemporaryDirectory(prefix="chatbridge-codex-") as temporary:
@@ -191,7 +225,15 @@ class CodexDeveloper:
                 await asyncio.shield(communication)
                 raise
 
-            events, thread_id, turn_state = _parse_events(stdout)
+            requested_session_id = self.session_id
+
+            def remember_new_thread(thread_id: str) -> None:
+                if requested_session_id is None:
+                    self.session_id = thread_id
+
+            events, thread_id, turn_state = _parse_events(stdout, on_thread_id=remember_new_thread)
+            if requested_session_id is not None and thread_id is not None and thread_id != requested_session_id:
+                raise CodexSessionMismatchError("Codex devolvió una conversación distinta del identificador solicitado")
             diagnostic = _diagnostic_text(events, stderr)
             if process.returncode != 0:
                 raise _execution_error(process.returncode, diagnostic)
@@ -199,10 +241,6 @@ class CodexDeveloper:
                 raise _classified_error(diagnostic, "Codex indicó que el turno falló")
             if thread_id is None or turn_state != "completed":
                 raise CodexEventError("La secuencia de eventos de Codex quedó incompleta")
-            if self.session_id is not None and thread_id != self.session_id:
-                # Codex may resolve a named thread to its canonical identifier.
-                self.session_id = thread_id
-
             try:
                 response = output_file.read_text(encoding="utf-8")
             except (OSError, UnicodeError) as error:
@@ -213,7 +251,11 @@ class CodexDeveloper:
             return response
 
 
-def _parse_events(stdout: bytes) -> tuple[list[dict[str, Any]], str | None, str | None]:
+def _parse_events(
+    stdout: bytes,
+    *,
+    on_thread_id: Callable[[str], None] | None = None,
+) -> tuple[list[dict[str, Any]], str | None, str | None]:
     try:
         text = stdout.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -240,6 +282,8 @@ def _parse_events(stdout: bytes) -> tuple[list[dict[str, Any]], str | None, str 
             if thread_id is not None or not isinstance(value, str) or not value.strip():
                 raise CodexEventError("Codex emitió un identificador de conversación inválido")
             thread_id = value
+            if on_thread_id is not None:
+                on_thread_id(thread_id)
         elif kind == "turn.started":
             if not thread_id or turn_started or turn_state is not None:
                 raise CodexEventError("Codex emitió un inicio de turno fuera de secuencia")
@@ -292,27 +336,168 @@ def _execution_error(returncode: int | None, diagnostic: str) -> CodexError:
     return _classified_error(diagnostic, "Codex terminó con un código de error")
 
 
-def effective_cli_settings(config: ChatBridgeConfig) -> tuple[str | None, str | None]:
-    """Obtiene solo modelo/esfuerzo efectivos desde ChatBridge y config del CLI.
+def _codex_config_paths(
+    codex_home: Path,
+    working_directory: Path | None,
+    repositories: tuple[Path, ...],
+) -> list[Path]:
+    # Codex carga antes la configuración de sistema y después la de usuario.
+    paths = [Path("/etc/codex/config.toml"), codex_home / "config.toml"]
+    if working_directory is None:
+        return paths
+    containing_repositories = [
+        repository for repository in repositories
+        if working_directory == repository or working_directory.is_relative_to(repository)
+    ]
+    if not containing_repositories:
+        return paths
+    repository = max(containing_repositories, key=lambda path: len(path.parts))
+    directories: list[Path] = []
+    current = working_directory
+    while True:
+        directories.append(current)
+        if current == repository:
+            break
+        current = current.parent
+    paths.extend(directory / ".codex" / "config.toml" for directory in reversed(directories))
+    return paths
 
-    No consulta la interfaz gráfica ni abre archivos de sesiones. Si no puede
-    identificar el modelo heredado, devuelve ``None`` para impedir una prueba real.
+
+def _read_codex_configs(
+    working_directory: Path | None,
+    authorized_repositories: tuple[Path, ...],
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]] | None:
+    env = os.environ if environment is None else environment
+    codex_home = Path(env.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+    documents: list[dict[str, Any]] = []
+    for path in _codex_config_paths(codex_home, working_directory, authorized_repositories):
+        try:
+            document = tomllib.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+            return None
+        if not isinstance(document, dict):
+            return None
+        documents.append(document)
+    return documents
+
+
+def effective_cli_settings(
+    config: ChatBridgeConfig,
+    *,
+    working_directory: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Resuelve solo modelo/esfuerzo de ChatBridge y config del CLI.
+
+    No consulta Codex Desktop ni abre credenciales o archivos de sesiones. Si
+    los valores heredados no se pueden identificar, devuelve ``None``.
     """
+    repositories = tuple(path.resolve() for path in config.authorized_repositories)
+    cwd = working_directory or config.working_directory.resolve()
+    documents = _read_codex_configs(cwd, repositories)
+    if documents is None or any("profile" in document for document in documents):
+        # El adaptador no pasa --profile y no intenta resolver perfiles legacy;
+        # bloquear es preferible a confirmar valores que el CLI pudiera cambiar.
+        return None, None
     values: dict[str, Any] = {}
-    codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
-    try:
-        values = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
-        pass
+    for document in documents:
+        for key in ("model", "model_reasoning_effort"):
+            if key in document:
+                values[key] = document[key]
 
     model = config.codex_model or values.get("model")
     effort = config.codex_reasoning_effort or values.get("model_reasoning_effort")
-    return (model if isinstance(model, str) and model else None,
-            effort if isinstance(effort, str) and effort else None)
+    return (
+        model.strip() if isinstance(model, str) and model.strip() else None,
+        effort.strip() if isinstance(effort, str) and effort.strip() else None,
+    )
 
 
-def run_read_only_test(config: ChatBridgeConfig) -> int:
-    """Prueba opcional que solo llama a Codex tras confirmación interactiva."""
+def _uses_alternate_provider(
+    documents: list[dict[str, Any]],
+    environment: Mapping[str, str],
+) -> bool:
+    for document in documents:
+        provider = document.get("model_provider", "openai")
+        if not isinstance(provider, str) or provider != "openai":
+            return True
+        providers = document.get("model_providers", {})
+        if not isinstance(providers, dict):
+            return True
+        settings = providers.get(provider, {})
+        if not isinstance(settings, dict):
+            return True
+        base_url = settings.get("base_url")
+        if base_url and base_url.rstrip("/") != "https://api.openai.com/v1":
+            return True
+        wire_api = settings.get("wire_api")
+        if wire_api and wire_api != "responses":
+            return True
+    return "OPENAI_BASE_URL" in environment
+
+
+def _uses_api_key_auth(
+    documents: list[dict[str, Any]],
+    environment: Mapping[str, str],
+) -> bool:
+    if any(name in environment for name in ("CODEX_API_KEY", "OPENAI_API_KEY")):
+        return True
+    for document in documents:
+        provider = document.get("model_provider", "openai")
+        providers = document.get("model_providers", {})
+        settings = providers.get(provider, {}) if isinstance(providers, dict) else {}
+        if isinstance(settings, dict) and any(key in settings for key in ("env_key", "api_key", "api_key_env")):
+            return True
+    return False
+
+
+def detect_codex_auth_mode(
+    executable: str,
+    *,
+    working_directory: Path,
+    authorized_repositories: tuple[Path, ...],
+    environment: Mapping[str, str] | None = None,
+) -> CodexAuthMode:
+    """Clasifica la autenticación sin abrir ni mostrar credenciales."""
+    env = os.environ if environment is None else environment
+    documents = _read_codex_configs(working_directory, authorized_repositories, environment=env)
+    if documents is None:
+        return CodexAuthMode.UNKNOWN
+    if any("profile" in document for document in documents):
+        return CodexAuthMode.UNKNOWN
+    if _uses_alternate_provider(documents, env):
+        return CodexAuthMode.ALTERNATE_PROVIDER
+    if _uses_api_key_auth(documents, env):
+        return CodexAuthMode.API_KEY
+    try:
+        result = subprocess.run(
+            [executable, "login", "status"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return CodexAuthMode.UNKNOWN
+    summary = f"{result.stdout}\n{result.stderr}".lower()
+    if result.returncode == 0 and "logged in using chatgpt" in summary:
+        return CodexAuthMode.CHATGPT
+    if "logged in using api key" in summary or "authenticated using api key" in summary:
+        return CodexAuthMode.API_KEY
+    if "not logged in" in summary or "not authenticated" in summary:
+        return CodexAuthMode.NOT_AUTHENTICATED
+    return CodexAuthMode.UNKNOWN
+
+
+def run_read_only_test(
+    config: ChatBridgeConfig,
+    *,
+    confirmation_input: Callable[[str], str] = input,
+) -> int:
+    """Prueba opcional de dos turnos; solo se ejecuta tras confirmación literal."""
     if not sys.stdin.isatty():
         print("La prueba real requiere una terminal interactiva para confirmar el uso de cuota.", file=sys.stderr)
         return 2
@@ -320,42 +505,59 @@ def run_read_only_test(config: ChatBridgeConfig) -> int:
     if executable is None:
         print("Codex CLI no está instalado o no está en PATH.", file=sys.stderr)
         return 2
-
-    from .environment import auth_summary
-
-    if auth_summary([executable, "login", "status"]) != "autenticado":
-        print("No se pudo verificar una autenticación válida de Codex; no se ejecutó la prueba.", file=sys.stderr)
-        return 2
-    model, effort = effective_cli_settings(config)
-    if model is None:
-        print("No se pudo determinar el modelo efectivo. Configura [codex].model antes de la prueba.", file=sys.stderr)
-        return 2
-
-    print("Esta consulta real puede consumir cuota existente de Codex. No activa facturación ni cambia ajustes globales.")
-    print(f"Modelo que se usará: {model}")
-    print(f"Razonamiento: {effort if effort else 'heredado del CLI'}")
-    print("Sandbox: solo lectura; la sesión será efímera y el directorio experimental se eliminará al terminar.")
-    print(f"Para confirmar que este es el modelo elegido, escribe exactamente: PROBAR {model}")
     try:
-        confirmation = input("> ")
+        cwd, repositories = validate_workspace(config)
+    except CodexWorkspaceError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    if detect_codex_auth_mode(
+        executable,
+        working_directory=cwd,
+        authorized_repositories=repositories,
+    ) is not CodexAuthMode.CHATGPT:
+        print("No se confirmó autenticación mediante ChatGPT; no se ejecutó la prueba.", file=sys.stderr)
+        return 2
+    model, effort = effective_cli_settings(config, working_directory=cwd)
+    if model is None or effort is None:
+        print("No se pudieron determinar el modelo y el razonamiento efectivos; no se ejecutó la prueba.", file=sys.stderr)
+        return 2
+
+    print("La prueba hace dos consultas reales y puede consumir cuota de Codex. No compra créditos ni cambia ajustes globales.")
+    print(f"Modelo CLI: {model}")
+    print(f"Razonamiento CLI: {effort}")
+    print("Sandbox: solo lectura. El hilo persistirá en el almacenamiento local habitual de Codex para poder reanudarlo.")
+    confirmation = f"PROBAR {model} {effort}"
+    print(f"Para confirmar que ambos ajustes son los elegidos, escribe exactamente: {confirmation}")
+    try:
+        answer = confirmation_input("> ")
     except (EOFError, KeyboardInterrupt):
         print("Prueba cancelada sin iniciar Codex.", file=sys.stderr)
         return 1
-    if confirmation != f"PROBAR {model}":
+    if answer != confirmation:
         print("La confirmación no coincide; no se ejecutó la prueba.", file=sys.stderr)
         return 1
 
-    cwd, _repositories = validate_workspace(config)
     try:
         experiment = Path(tempfile.mkdtemp(prefix=".chatbridge-experiment-", dir=cwd))
     except OSError:
         print("No se pudo preparar el directorio experimental.", file=sys.stderr)
         return 2
     test_config = replace(config, working_directory=experiment, codex_model=model, codex_reasoning_effort=effort)
+    developer = CodexDeveloper(test_config, executable=executable, read_only_test=True)
+    reference = secrets.token_urlsafe(9)
+    remember_prompt = (
+        "Esta es una prueba de continuidad de conversación. No inspecciones ni modifiques archivos. "
+        f"Recuerda el valor exacto {reference} y responde únicamente LISTO."
+    )
+    recall_prompt = "Sin explicación, devuelve únicamente el valor exacto de referencia que te pedí recordar."
     try:
-        developer = CodexDeveloper(test_config, executable=executable, read_only_test=True)
-        response = asyncio.run(developer.respond("Responde únicamente con OK. No inspecciones ni modifiques archivos."))
-        print(f"Prueba completada: Codex devolvió {len(response)} caracteres.")
+        first_response = asyncio.run(developer.respond(remember_prompt))
+        if first_response.strip() != "LISTO":
+            raise CodexResponseError("La primera respuesta no confirmó el inicio de la prueba")
+        second_response = asyncio.run(developer.respond(recall_prompt))
+        if second_response.strip() != reference:
+            raise CodexResponseError("La conversación no conservó el valor entre turnos")
+        print("Prueba completada: el segundo turno recuperó el valor del primero.")
         return 0
     except CodexError as error:
         print(f"La prueba de Codex falló ({type(error).__name__}): {error}", file=sys.stderr)

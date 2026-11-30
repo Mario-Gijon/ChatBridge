@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import tempfile
@@ -7,7 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from chatbridge.codex import (
+    CodexAuthMode,
     CodexAuthenticationError,
+    CodexConfigurationError,
     CodexDeveloper,
     CodexEventError,
     CodexExecutionError,
@@ -18,8 +21,10 @@ from chatbridge.codex import (
     CodexPermissionError,
     CodexQuotaError,
     CodexResponseError,
+    CodexSessionMismatchError,
     CodexWorkspaceError,
     build_command,
+    detect_codex_auth_mode,
     effective_cli_settings,
     run_read_only_test,
 )
@@ -41,7 +46,8 @@ with Path(os.environ["CHATBRIDGE_FAKE_CALLS"]).open("a", encoding="utf-8") as st
     stream.write(json.dumps(args) + "\n")
 mode = os.environ.get("CHATBRIDGE_FAKE_MODE", "success")
 state_file = Path(os.environ["CHATBRIDGE_FAKE_STATE"])
-if "resume" in args:
+resuming = "resume" in args
+if resuming:
     previous = int(state_file.read_text(encoding="utf-8")) if state_file.exists() else 1
     state_file.write_text(str(previous + 1), encoding="utf-8")
 else:
@@ -75,15 +81,19 @@ if mode == "invalid_json":
 if mode == "invalid_type":
     print(json.dumps({"type": 12}))
     raise SystemExit(0)
+if mode == "invalid_after_thread":
+    print(json.dumps({"type": "thread.started", "thread_id": "thread-123"}))
+    print("{broken json")
+    raise SystemExit(0)
 
-thread_id = os.environ.get("CHATBRIDGE_FAKE_THREAD", "thread-123")
+thread_id = os.environ.get("CHATBRIDGE_FAKE_THREAD") or (args[-2] if resuming else "thread-123")
 events = [] if mode == "no_thread" else [{"type": "thread.started", "thread_id": thread_id}]
 events.extend((
     {"type": "turn.started"},
     {"type": "item.started", "item": {"type": "agent_message"}},
     {"type": "item.completed", "item": {"type": "agent_message"}},
 ))
-if mode == "turn_failed":
+if mode in ("turn_failed", "failure_after_thread"):
     events.append({"type": "turn.failed", "error": {"message": "quota reached"}})
 else:
     events.append({"type": "turn.completed"})
@@ -94,6 +104,9 @@ if mode != "missing_response":
     output.write_text(response, encoding="utf-8")
 if mode == "empty_response":
     output.write_text("   \n", encoding="utf-8")
+if mode == "failure_after_thread":
+    print("synthetic post-event failure", file=sys.stderr)
+    raise SystemExit(7)
 '''
 
 
@@ -126,11 +139,17 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
             (self.repo,),
             "mock",
             "Instant",
-            None,
-            None,
+            "test-model",
+            "medium",
             5,
             0,
         )
+        self.auth_patch = patch(
+            "chatbridge.codex.detect_codex_auth_mode",
+            return_value=CodexAuthMode.CHATGPT,
+        )
+        self.auth_patch.start()
+        self.addCleanup(self.auth_patch.stop)
 
     def calls(self):
         if not self.calls_file.exists():
@@ -175,8 +194,9 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("--sandbox", command)
         self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
-        self.assertIn("--ephemeral", command)
+        self.assertNotIn("--ephemeral", command)
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", command)
+        self.assertLess(command.index("--sandbox"), command.index("resume") if "resume" in command else len(command))
 
     def test_effective_model_and_reasoning_are_read_from_cli_or_explicit_config(self):
         with tempfile.TemporaryDirectory() as codex_home:
@@ -184,10 +204,118 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
                 'model = "cli-model"\nmodel_reasoning_effort = "medium"\n',
                 encoding="utf-8",
             )
+            inherited = ChatBridgeConfig(self.repo, (self.repo,), "mock", "Instant", None, None, 5, 0)
             with patch.dict(os.environ, {"CODEX_HOME": codex_home}):
-                self.assertEqual(effective_cli_settings(self.config), ("cli-model", "medium"))
+                self.assertEqual(effective_cli_settings(inherited), ("cli-model", "medium"))
                 explicit = ChatBridgeConfig(self.repo, (self.repo,), "mock", "Instant", "chosen", "high", 5, 0)
                 self.assertEqual(effective_cli_settings(explicit), ("chosen", "high"))
+
+    def test_auth_mode_distinguishes_chatgpt_and_api_key_status_without_echoing_output(self):
+        from subprocess import CompletedProcess
+
+        environment = {"CODEX_HOME": str(self.root / "empty-codex-home")}
+        status = CompletedProcess(["codex", "login", "status"], 0, "Logged in using ChatGPT", "")
+        with patch("chatbridge.codex.subprocess.run", return_value=status):
+            mode = detect_codex_auth_mode(
+                "codex",
+                working_directory=self.repo,
+                authorized_repositories=(self.repo,),
+                environment=environment,
+            )
+        self.assertIs(mode, CodexAuthMode.CHATGPT)
+
+        status = CompletedProcess(["codex", "login", "status"], 0, "Logged in using API key", "")
+        with patch("chatbridge.codex.subprocess.run", return_value=status):
+            mode = detect_codex_auth_mode(
+                "codex",
+                working_directory=self.repo,
+                authorized_repositories=(self.repo,),
+                environment=environment,
+            )
+        self.assertIs(mode, CodexAuthMode.API_KEY)
+
+    def test_api_key_environment_and_alternate_provider_block_auth_probe(self):
+        environment = {
+            "CODEX_HOME": str(self.root / "empty-codex-home"),
+            "CODEX_API_KEY": "TEST_SECRET_SENTINEL",
+        }
+        with patch("chatbridge.codex.subprocess.run") as run:
+            mode = detect_codex_auth_mode(
+                "codex",
+                working_directory=self.repo,
+                authorized_repositories=(self.repo,),
+                environment=environment,
+            )
+        self.assertIs(mode, CodexAuthMode.API_KEY)
+        run.assert_not_called()
+
+        codex_home = self.root / "key-provider-home"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text(
+            '[model_providers.openai]\nenv_key = "PRIVATE_ENV_NAME"\n',
+            encoding="utf-8",
+        )
+        environment = {"CODEX_HOME": str(codex_home)}
+        with patch("chatbridge.codex.subprocess.run") as run:
+            mode = detect_codex_auth_mode(
+                "codex",
+                working_directory=self.repo,
+                authorized_repositories=(self.repo,),
+                environment=environment,
+            )
+        self.assertIs(mode, CodexAuthMode.API_KEY)
+        run.assert_not_called()
+
+        codex_home = self.root / "custom-home"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text('model_provider = "local-provider"\n', encoding="utf-8")
+        environment = {"CODEX_HOME": str(codex_home)}
+        with patch("chatbridge.codex.subprocess.run") as run:
+            mode = detect_codex_auth_mode(
+                "codex",
+                working_directory=self.repo,
+                authorized_repositories=(self.repo,),
+                environment=environment,
+            )
+        self.assertIs(mode, CodexAuthMode.ALTERNATE_PROVIDER)
+        run.assert_not_called()
+
+    def test_active_cli_profile_is_unresolved_and_blocks_real_auth(self):
+        with tempfile.TemporaryDirectory() as codex_home:
+            (Path(codex_home) / "config.toml").write_text(
+                'profile = "selected"\n[profiles.selected]\nmodel = "profile-model"\nmodel_reasoning_effort = "high"\n',
+                encoding="utf-8",
+            )
+            environment = {"CODEX_HOME": codex_home}
+            with patch("chatbridge.codex.subprocess.run") as run:
+                mode = detect_codex_auth_mode(
+                    "codex",
+                    working_directory=self.repo,
+                    authorized_repositories=(self.repo,),
+                    environment=environment,
+                )
+            self.assertIs(mode, CodexAuthMode.UNKNOWN)
+            run.assert_not_called()
+            blank = ChatBridgeConfig(self.repo, (self.repo,), "mock", "Instant", None, None, 5, 0)
+            with patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(effective_cli_settings(blank), (None, None))
+
+    async def test_real_test_requires_exact_confirmation_before_any_query(self):
+        class InteractiveInput(io.StringIO):
+            def isatty(self):
+                return True
+
+        with (
+            patch("sys.stdin", InteractiveInput("incorrecta\n")),
+            patch("chatbridge.codex.shutil.which", return_value=str(self.fake)),
+            patch("builtins.print"),
+        ):
+            result = run_read_only_test(
+                self.config,
+                confirmation_input=lambda _prompt: "incorrecta",
+            )
+        self.assertEqual(result, 1)
+        self.assertEqual(self.calls(), [])
 
     def test_real_test_refuses_noninteractive_use_before_cli_lookup(self):
         with patch("sys.stdin") as stdin, patch("chatbridge.codex.shutil.which") as lookup, patch("builtins.print"):
@@ -216,7 +344,8 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_accepts_explicit_existing_conversation_id(self):
         developer = CodexDeveloper(self.config, session_id="existing-thread", executable=str(self.fake))
-        await developer.respond("continuar conversación")
+        with patch.dict(os.environ, {"CHATBRIDGE_FAKE_THREAD": ""}):
+            await developer.respond("continuar conversación")
         self.assertEqual(self.calls()[0][-2:], ["existing-thread", "-"])
 
     async def test_detects_process_failure_without_exposing_stderr_or_retrying(self):
@@ -226,6 +355,20 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
             await developer.respond("prompt privado")
         self.assertNotIn("TEST_SECRET_SENTINEL", str(raised.exception))
         self.assertEqual(len(self.calls()), 1)
+
+    async def test_blocks_api_key_auth_before_starting_codex(self):
+        with patch("chatbridge.codex.detect_codex_auth_mode", return_value=CodexAuthMode.API_KEY):
+            with self.assertRaises(CodexAuthenticationError):
+                await CodexDeveloper(self.config, executable=str(self.fake)).respond("prompt")
+        self.assertEqual(self.calls(), [])
+
+    async def test_blocks_execution_when_effective_model_or_reasoning_is_unknown(self):
+        blank = ChatBridgeConfig(self.repo, (self.repo,), "mock", "Instant", None, None, 5, 0)
+        with tempfile.TemporaryDirectory() as codex_home:
+            with patch.dict(os.environ, {"CODEX_HOME": codex_home}):
+                with self.assertRaises(CodexConfigurationError):
+                    await CodexDeveloper(blank, executable=str(self.fake)).respond("prompt")
+        self.assertEqual(self.calls(), [])
 
     async def test_classifies_authentication_and_quota_failures(self):
         for mode, error_type in (("auth", CodexAuthenticationError), ("quota", CodexQuotaError)):
@@ -250,8 +393,31 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_turn_failure_event_is_not_returned_as_a_partial_response(self):
         os.environ["CHATBRIDGE_FAKE_MODE"] = "turn_failed"
+        developer = CodexDeveloper(self.config, executable=str(self.fake))
         with self.assertRaises(CodexQuotaError):
-            await CodexDeveloper(self.config, executable=str(self.fake)).respond("prompt")
+            await developer.respond("prompt")
+        self.assertEqual(developer.session_id, "thread-123")
+
+    async def test_keeps_new_session_id_when_turn_fails_after_thread_started(self):
+        os.environ["CHATBRIDGE_FAKE_MODE"] = "failure_after_thread"
+        developer = CodexDeveloper(self.config, executable=str(self.fake))
+        with self.assertRaises(CodexQuotaError):
+            await developer.respond("prompt")
+        self.assertEqual(developer.session_id, "thread-123")
+
+    async def test_keeps_new_session_id_if_later_jsonl_event_is_invalid(self):
+        os.environ["CHATBRIDGE_FAKE_MODE"] = "invalid_after_thread"
+        developer = CodexDeveloper(self.config, executable=str(self.fake))
+        with self.assertRaises(CodexEventError):
+            await developer.respond("prompt")
+        self.assertEqual(developer.session_id, "thread-123")
+
+    async def test_rejects_a_different_thread_id_on_explicit_resume(self):
+        os.environ["CHATBRIDGE_FAKE_THREAD"] = "different-thread"
+        developer = CodexDeveloper(self.config, session_id="requested-thread", executable=str(self.fake))
+        with self.assertRaises(CodexSessionMismatchError):
+            await developer.respond("prompt")
+        self.assertEqual(developer.session_id, "requested-thread")
 
     async def test_rejects_invalid_jsonl_events_and_incomplete_sequence(self):
         for mode in ("invalid_json", "invalid_type", "no_thread"):
@@ -278,14 +444,15 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
         os.environ["CHATBRIDGE_FAKE_MODE"] = "slow"
         first = CodexDeveloper(self.config, session_id="same-thread", executable=str(self.fake))
         second = CodexDeveloper(self.config, session_id="same-thread", executable=str(self.fake))
-        running = asyncio.create_task(first.respond("primera"))
-        for _ in range(50):
-            if self.started_file.exists():
-                break
-            await asyncio.sleep(0.01)
-        with self.assertRaises(CodexExecutionError):
-            await second.respond("segunda")
-        await running
+        with patch.dict(os.environ, {"CHATBRIDGE_FAKE_THREAD": ""}):
+            running = asyncio.create_task(first.respond("primera"))
+            for _ in range(50):
+                if self.started_file.exists():
+                    break
+                await asyncio.sleep(0.01)
+            with self.assertRaises(CodexExecutionError):
+                await second.respond("segunda")
+            await running
         self.assertEqual(len(self.calls()), 1)
 
     async def test_validates_working_directory_against_authorized_repositories(self):
