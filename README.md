@@ -1,19 +1,20 @@
 # ChatBridge
 
-ChatBridge reúne los contratos y prototipos locales del intercambio entre un supervisor y Codex. El supervisor sigue siendo simulado: la investigación del Hito 03 no encontró una interfaz que cumpla simultáneamente los requisitos de chat normal Instant y uso de cuota, así que el adaptador real del supervisor sigue bloqueado.
+ChatBridge reúne los contratos y prototipos locales del intercambio entre un supervisor y Codex. El supervisor simulado sigue siendo la opción predeterminada. El Hito 03B añade un adaptador genérico para páginas web de chat autorizadas, validado solo con una página local controlada. No hay integración configurada con un proveedor externo.
 
 ## Límites
 
 - `--demo` solo usa el supervisor y el desarrollador simulados; no llama a modelos.
 - El adaptador Codex hereda sandbox y aprobaciones del CLI. No interpreta prompts ni respuestas, no reintenta y no selecciona otra conversación de forma implícita.
+- `BrowserSupervisor` automatiza únicamente selectores DOM configurados en una página cuyo origen se autoriza explícitamente. Usa un proceso headless y un contexto de navegador temporal; no carga perfiles existentes, accede a cookies o credenciales, usa el portapapeles ni controla entradas globales.
+- El adaptador de navegador no elude CAPTCHA, controles de acceso o límites. Requiere autorización del proveedor antes de conectarlo a una interfaz externa. En este hito solo se probó con una página local.
 - La lista de repositorios autorizados permite validar el directorio configurado, pero no es un sandbox. Codex aplica sus propios permisos.
 - La prueba real opcional de Codex es de solo lectura, requiere terminal y confirmación explícita del modelo y razonamiento del CLI, y puede consumir cuota existente. No se ejecuta en el demo ni durante las pruebas automatizadas.
-- No se implementa conexión con ChatGPT, automatización del navegador ni interfaz gráfica.
 - No se guardan credenciales, sesiones de navegador, prompts, respuestas ni registros de conversación en el repositorio.
 
 ## Requisitos
 
-Python 3.11 o posterior. Codex CLI se necesita solo para usar `CodexDeveloper` o ejecutar la prueba real opcional. No hay dependencias Python externas.
+Python 3.11 o posterior. Playwright se usa para `BrowserSupervisor`; instalar las dependencias con `python -m pip install -r requirements.txt`. Codex CLI se necesita solo para usar `CodexDeveloper` o ejecutar la prueba real opcional.
 
 ## Demostración simulada
 
@@ -75,10 +76,40 @@ END_CODEX_PROMPT
 
 Los mensajes independientes `PROJECT_FINISHED` y `REQUIRES_HUMAN` finalizan o pausan el ciclo. Se reconocen solo si constituyen el mensaje completo del supervisor. El texto dentro del sobre se transmite intacto.
 
+## Adaptador web aislado
+
+`chatbridge.browser.BrowserSupervisor` implementa el contrato `Supervisor`. Abre una página en un navegador headless nuevo y un contexto temporal vacío. La URL debe coincidir con `authorized_origin`; la navegación principal a otro origen se bloquea. La conversación se localiza con selectores CSS configurados por quien integra el adaptador.
+
+Para usar Chromium incluido por Playwright, instala su navegador con `python -m playwright install chromium`. En Arch Linux también puedes reutilizar el ejecutable del sistema, por ejemplo `/usr/bin/chromium` o `/usr/bin/brave`, pasándolo como `executable_path`; no se modifica su perfil ni la configuración global.
+
+```python
+from chatbridge.browser import BrowserPageSelectors, BrowserSupervisor
+
+selectors = BrowserPageSelectors(
+    composer="textarea#prompt",
+    send_button="button#send",
+    assistant_messages="article[data-role='assistant']",
+    streaming_indicator="[aria-busy='true']",
+    human_intervention="[data-state='requires-human']",
+    error_indicator="[role='alert']",
+)
+
+supervisor = BrowserSupervisor(
+    "http://127.0.0.1:8765/chat",
+    authorized_origin="http://127.0.0.1:8765",
+    selectors=selectors,
+    executable_path="/usr/bin/chromium",
+)
+```
+
+El adaptador llena el campo mediante DOM y hace clic en el botón configurado. Espera una respuesta nueva después del historial inicial, comprueba que el indicador de generación haya desaparecido y que el texto se mantenga estable, y solo entonces devuelve sus fragmentos. Un envío pendiente no se repite; ante error, desconexión o timeout se detiene. El marcador `REQUIRES_HUMAN` se transmite para que `SessionRunner` pause. Los selectores y el origen dependen de cada interfaz y no se proporcionan configuraciones de proveedores.
+
+No se importan cookies, estado de almacenamiento, tokens, perfiles o datos de sesión; se rechazan credenciales y parámetros de consulta en la URL; no se abren endpoints privados ni se usan teclado, ratón, portapapeles o foco global. El contexto se cierra al terminar y no persiste. CAPTCHA y controles de acceso requieren intervención humana; no se intenta resolverlos. Ver [docs/HITO-03B.md](docs/HITO-03B.md) para pruebas y límites.
+
 ## Pruebas
 
 ```bash
 python -m unittest discover -v
 ```
 
-Las pruebas del adaptador usan un ejecutable falso y no invocan un modelo real. Consulta [ROADMAP.md](ROADMAP.md) y los informes de [Hito 00](docs/HITO-00.md), [Hito 01](docs/HITO-01.md), [Hito 02](docs/HITO-02.md) y [Hito 03](docs/HITO-03.md).
+Las pruebas del adaptador Codex usan un ejecutable falso y no invocan un modelo real. Las pruebas Playwright usan un servidor loopback y se omiten si Playwright y Brave/Chromium no están instalados. Consulta [ROADMAP.md](ROADMAP.md) y los informes de [Hito 00](docs/HITO-00.md), [Hito 01](docs/HITO-01.md), [Hito 02](docs/HITO-02.md), [Hito 03](docs/HITO-03.md) y [Hito 03B](docs/HITO-03B.md).

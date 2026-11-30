@@ -18,6 +18,10 @@ Implementar Codex CLI con subprocess asíncrono de Python, entrada multilínea p
 
 **Completado con bloqueo documentado.** El adaptador local confirma el modo de autenticación, bloquea proveedores no verificados y conserva IDs de conversación en fallos. La vía oficial más cercana para un supervisor usa el uso del plan de ChatGPT mediante SIWC; para Plus comparte el límite de cinco horas y no accede a conversaciones normales. Por ello, el supervisor permanece simulado. Véase [docs/HITO-03.md](docs/HITO-03.md).
 
+## Hito 03B — Adaptador de navegador aislado
+
+**Completado con alcance local.** Añade `BrowserSupervisor` basado en Playwright, compatible con el contrato existente y validado contra una página local controlada en Brave headless sobre Hyprland. Se prueban respuestas progresivas y completas, varios turnos, errores, intervención humana, timeout y prevención de envíos duplicados. No se ha conectado a ningún proveedor externo ni se han validado selectores específicos de una interfaz. La continuidad real de Codex de dos turnos comunicada por el usuario queda registrada en [docs/HITO-03B.md](docs/HITO-03B.md).
+
 ## Hito 04 — Ciclo y controles
 
 Unir los adaptadores con límites opcionales de intercambios, pausa, reanudación y finalización segura. No iniciar un nuevo hito al alcanzar el límite o solicitar el cierre.
