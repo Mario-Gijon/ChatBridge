@@ -37,6 +37,7 @@ traces/
 *.sqlite
 *.sqlite3
 *.db
+.chatbridge-experiment-*/
 browser-data/
 browser-profile/
 .brave-profile/

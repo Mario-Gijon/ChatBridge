@@ -12,7 +12,7 @@ Validar la configuración TOML local y completar un ciclo simulado de mensajes p
 
 ## Hito 02 — Adaptador local de Codex
 
-Implementar Codex CLI con subprocess de Python, entrada multilínea por stdin, eventos JSONL, respuesta final completa y continuación por identificador. Preservar el modelo y razonamiento configurados; tratar errores, permisos y límites sin reintentos que cambien de modelo.
+Implementar Codex CLI con subprocess asíncrono de Python, entrada multilínea por stdin, eventos JSONL, respuesta final completa y continuación por identificador. Preservar el modelo y razonamiento configurados; tratar errores, permisos y límites sin reintentos que cambien de modelo. Añadir pruebas con CLI falso y una consulta real opcional de solo lectura con confirmación explícita. **Completado.**
 
 ## Hito 03 — Supervisor autorizado
 
