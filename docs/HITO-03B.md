@@ -24,7 +24,7 @@ La comprobación se realizó en Arch Linux bajo Hyprland/Wayland con Playwright 
 
 La suite de integración solo sirve una página de prueba en `127.0.0.1`; la página simula una respuesta incremental, una respuesta completa, dos turnos, error, intervención humana, espera agotada y redirección entre orígenes. No se abrió ningún sitio externo, no se enviaron consultas reales a modelos y no se usaron cuotas. Las pruebas registran los mensajes sintéticos solo en memoria y no imprimen su contenido.
 
-Antes y después de ejecutar la suite, y también antes, durante y después de un intercambio local, se consultaron el identificador de la ventana activa y el conjunto de ventanas de Hyprland. En las comprobaciones repetidas, ambos permanecieron iguales. El navegador fue headless, por lo que no mostró ni enfocó una ventana. No se hizo una prueba manual de escritura simultánea en otra aplicación; la validación confirma que esta ejecución no altera el foco global ni añade una ventana visible.
+Antes y después de ejecutar la suite, y también antes, durante y después de un intercambio local, se consultaron el identificador de la ventana activa y el conjunto de ventanas de Hyprland. Una primera medición agregada observó una diferencia del identificador entre muestras, cuya causa no se pudo determinar. En dos repeticiones con muestras por fase, el identificador activo y el conjunto de ventanas permanecieron iguales. El navegador fue headless, por lo que no mostró ni enfocó una ventana. No se hizo una prueba manual de escritura simultánea en otra aplicación; estas sondas técnicas no bastan para garantizar interacción concurrente bajo toda actividad del escritorio.
 
 ## Continuidad real de Codex comunicada por el usuario
 
