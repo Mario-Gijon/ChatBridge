@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from enum import Enum
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import shlex
 import shutil
-import sys
 import subprocess
+import sys
 import tempfile
 import tomllib
 from typing import Any, Callable, Mapping
@@ -73,6 +76,18 @@ class CodexConfigurationError(CodexError):
 
 class CodexSessionMismatchError(CodexError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class CodexProgressEvent:
+    """Resumen seguro de un evento observable del CLI; no incluye texto libre."""
+
+    category: str
+    detail: str
+
+
+_MAX_DIAGNOSTIC_BYTES = 512 * 1024
+_MAX_EVENT_BYTES = 16 * 1024 * 1024
 
 
 class CodexAuthMode(Enum):
@@ -144,11 +159,15 @@ class CodexDeveloper:
         session_id: str | None = None,
         executable: str = "codex",
         read_only_test: bool = False,
+        progress_callback: Callable[[CodexProgressEvent], None] | None = None,
+        final_response_callback: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.session_id = session_id
         self.executable = executable
         self.read_only_test = read_only_test
+        self.progress_callback = progress_callback
+        self.final_response_callback = final_response_callback
         self._in_flight = False
 
     def command_for(self, output_file: Path, working_directory: Path | None = None) -> list[str]:
@@ -212,19 +231,12 @@ class CodexDeveloper:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,
+                    limit=_MAX_EVENT_BYTES,
                 )
             except FileNotFoundError as error:
                 raise CodexNotInstalledError("No se encontró Codex CLI en PATH") from error
             except OSError as error:
                 raise CodexExecutionError("No se pudo iniciar Codex CLI") from error
-
-            communication = asyncio.create_task(process.communicate(prompt.encode("utf-8")))
-            try:
-                stdout, stderr = await asyncio.shield(communication)
-            except asyncio.CancelledError:
-                # No matar una ejecución por cancelar la espera; termina y drena ambos pipes.
-                await asyncio.shield(communication)
-                raise
 
             requested_session_id = self.session_id
 
@@ -232,10 +244,24 @@ class CodexDeveloper:
                 if requested_session_id is None:
                     self.session_id = thread_id
 
-            events, thread_id, turn_state = _parse_events(stdout, on_thread_id=remember_new_thread)
+            event_stream = _CodexEventStream(
+                working_directory=cwd,
+                repositories=repositories,
+                on_thread_id=remember_new_thread,
+                on_progress=self.progress_callback,
+            )
+            communication = asyncio.create_task(
+                _stream_process(process, prompt.encode("utf-8"), event_stream)
+            )
+            try:
+                await asyncio.shield(communication)
+            except asyncio.CancelledError:
+                # No matar una ejecución por cancelar la espera; termina y drena ambos pipes.
+                await asyncio.shield(communication)
+                raise
+            thread_id, turn_state, diagnostic = event_stream.result()
             if requested_session_id is not None and thread_id is not None and thread_id != requested_session_id:
                 raise CodexSessionMismatchError("Codex devolvió una conversación distinta del identificador solicitado")
-            diagnostic = _diagnostic_text(events, stderr)
             if process.returncode != 0:
                 raise _execution_error(process.returncode, diagnostic)
             if turn_state == "failed":
@@ -249,62 +275,242 @@ class CodexDeveloper:
             if not response.strip():
                 raise CodexResponseError("Codex dejó una respuesta final vacía")
             self.session_id = thread_id
+            _safe_callback(self.final_response_callback, response)
             return response
 
 
-def _parse_events(
-    stdout: bytes,
-    *,
-    on_thread_id: Callable[[str], None] | None = None,
-) -> tuple[list[dict[str, Any]], str | None, str | None]:
-    try:
-        text = stdout.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise CodexEventError("Codex emitió eventos que no son UTF-8 válido") from error
-    events: list[dict[str, Any]] = []
-    thread_id: str | None = None
-    turn_started = False
-    turn_state: str | None = None
-    for line in text.splitlines():
-        if not line.strip():
-            continue
+async def _stream_process(process: asyncio.subprocess.Process, prompt: bytes, stream: _CodexEventStream) -> None:
+    """Escribe el prompt completo y drena stdout/stderr de forma concurrente."""
+    assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+
+    async def write_prompt() -> None:
         try:
-            event = json.loads(line)
-        except json.JSONDecodeError as error:
-            raise CodexEventError("Codex emitió una línea JSONL inválida") from error
+            process.stdin.write(prompt)
+            await process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            process.stdin.close()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                await process.stdin.wait_closed()
+
+    async def read_stdout() -> None:
+        while True:
+            try:
+                line = await process.stdout.readline()
+            except ValueError:
+                stream.reject_large_event()
+                while await process.stdout.read(65536):
+                    pass
+                return
+            if not line:
+                break
+            stream.feed(line)
+
+    async def read_stderr() -> None:
+        while chunk := await process.stderr.read(65536):
+            stream.add_stderr(chunk)
+
+    tasks = [
+        asyncio.create_task(write_prompt()),
+        asyncio.create_task(read_stdout()),
+        asyncio.create_task(read_stderr()),
+        asyncio.create_task(process.wait()),
+    ]
+    outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            raise outcome
+
+
+def _safe_callback(callback, value) -> None:
+    if callback is None:
+        return
+    try:
+        callback(value)
+    except Exception:
+        # Observability must never change execution or trigger a second CLI call.
+        pass
+
+
+class _CodexEventStream:
+    def __init__(self, *, working_directory: Path, repositories: tuple[Path, ...], on_thread_id, on_progress) -> None:
+        self.working_directory = working_directory
+        self.repositories = repositories
+        self.on_thread_id = on_thread_id
+        self.on_progress = on_progress
+        self.thread_id: str | None = None
+        self.turn_started = False
+        self.turn_state: str | None = None
+        self.diagnostic = bytearray()
+        self.parse_error: CodexEventError | None = None
+
+    def add_stderr(self, chunk: bytes) -> None:
+        # Retain only a bounded tail for error classification while draining all output.
+        self.diagnostic.extend(chunk)
+        if len(self.diagnostic) > _MAX_DIAGNOSTIC_BYTES:
+            del self.diagnostic[:len(self.diagnostic) - _MAX_DIAGNOSTIC_BYTES]
+
+    def feed(self, line: bytes) -> None:
+        if self.parse_error is not None:
+            return
+        if len(line) > _MAX_EVENT_BYTES:
+            self.parse_error = CodexEventError("Codex emitió un evento JSONL demasiado grande")
+            return
+        try:
+            text = line.decode("utf-8")
+            if not text.strip():
+                return
+            event = json.loads(text)
+            self._accept(event)
+        except UnicodeDecodeError:
+            self.parse_error = CodexEventError("Codex emitió eventos que no son UTF-8 válido")
+        except json.JSONDecodeError:
+            self.parse_error = CodexEventError("Codex emitió una línea JSONL inválida")
+        except CodexEventError as error:
+            self.parse_error = error
+
+    def _accept(self, event: Any) -> None:
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):
             raise CodexEventError("Codex emitió un evento JSONL sin tipo válido")
-        if turn_state == "completed":
+        if self.turn_state == "completed":
             raise CodexEventError("Codex emitió eventos después de completar el turno")
-        events.append(event)
         kind = event["type"]
         if kind == "thread.started":
             value = event.get("thread_id")
-            if thread_id is not None or not isinstance(value, str) or not value.strip():
+            if self.thread_id is not None or not isinstance(value, str) or not value.strip():
                 raise CodexEventError("Codex emitió un identificador de conversación inválido")
-            thread_id = value
-            if on_thread_id is not None:
-                on_thread_id(thread_id)
+            self.thread_id = value
+            _safe_callback(self.on_thread_id, value)
         elif kind == "turn.started":
-            if not thread_id or turn_started or turn_state is not None:
+            if not self.thread_id or self.turn_started or self.turn_state is not None:
                 raise CodexEventError("Codex emitió un inicio de turno fuera de secuencia")
-            turn_started = True
+            self.turn_started = True
         elif kind == "turn.completed":
-            if not turn_started or turn_state is not None:
+            if not self.turn_started or self.turn_state is not None:
                 raise CodexEventError("Codex emitió una finalización de turno fuera de secuencia")
-            turn_state = "completed"
+            self.turn_state = "completed"
         elif kind in {"turn.failed", "error"}:
-            if turn_state is not None:
+            if self.turn_state is not None:
                 raise CodexEventError("Codex emitió un evento contradictorio después del turno")
-            turn_state = "failed"
-    return events, thread_id, turn_state
+            self.turn_state = "failed"
+            # Keep raw failure detail only in process memory; it is never rendered.
+            self.diagnostic.extend(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+        summary = _progress_summary(
+            event,
+            working_directory=self.working_directory,
+            repositories=self.repositories,
+        )
+        if summary is not None:
+            _safe_callback(self.on_progress, summary)
+
+    def reject_large_event(self) -> None:
+        if self.parse_error is None:
+            self.parse_error = CodexEventError("Codex emitió un evento JSONL demasiado grande")
+
+    def result(self) -> tuple[str | None, str | None, str]:
+        if self.parse_error is not None:
+            raise self.parse_error
+        return self.thread_id, self.turn_state, self.diagnostic.decode("utf-8", errors="replace").lower()
 
 
-def _diagnostic_text(events: list[dict[str, Any]], stderr: bytes) -> str:
-    """Agrega diagnósticos solo en memoria para clasificarlos; nunca los devuelve."""
-    pieces = [stderr.decode("utf-8", errors="replace")]
-    pieces.extend(json.dumps(event, ensure_ascii=False) for event in events)
-    return "\n".join(pieces).lower()
+def _progress_summary(event: dict[str, Any], *, working_directory: Path, repositories: tuple[Path, ...]) -> CodexProgressEvent | None:
+    kind = event["type"]
+    if kind == "thread.started":
+        return CodexProgressEvent("conversación", "ID de conversación recibido")
+    if kind == "turn.started":
+        return CodexProgressEvent("estado", "Codex comenzó el turno")
+    if kind == "turn.completed":
+        return CodexProgressEvent("estado", "Codex completó el turno")
+    if kind in {"turn.failed", "error"}:
+        return CodexProgressEvent("error", "Codex informó un error")
+    item = event.get("item")
+    if not isinstance(item, dict):
+        return None
+    item_type = item.get("type")
+    if item_type == "command_execution":
+        command = item.get("command")
+        state = item.get("status")
+        exit_code = item.get("exit_code")
+        if kind == "item.started":
+            return CodexProgressEvent("comando", _safe_command(command, working_directory, repositories))
+        if kind == "item.completed":
+            outcome = "finalizado" if state == "completed" else "estado: desconocido"
+            if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+                outcome += f", código {exit_code}"
+            return CodexProgressEvent("resultado", f"Comando {outcome}")
+        return None
+    if item_type == "file_change" and kind == "item.completed":
+        raw_changes = item.get("changes", [])
+        paths: list[str] = []
+        if isinstance(raw_changes, list):
+            for change in raw_changes[:20]:
+                if isinstance(change, dict) and isinstance(change.get("path"), str):
+                    paths.append(_safe_path(change["path"], working_directory, repositories))
+        return CodexProgressEvent("archivos", ", ".join(paths) if paths else "cambio de archivos registrado")
+    if item_type in {"agent_message", "reasoning"}:
+        return CodexProgressEvent("actividad", "Codex actualizó la respuesta" if item_type == "agent_message" else "Codex continúa razonando")
+    return None
+
+
+_SECRET_ASSIGNMENT = re.compile(r"(?i)\b([A-Z_]*(?:TOKEN|PASSWORD|SECRET|API_KEY|COOKIE|AUTH)[A-Z_]*)=((?:\"[^\"]*\"|'[^']*'|[^\s;&|]+))")
+_SECRET_OPTION = re.compile(r"(?i)(--?(?:token|password|secret|api-key|cookie|auth))(?:=|\s+)((?:\"[^\"]*\"|'[^']*'|[^\s]+))")
+_COMMAND_VALUE_OPTION = re.compile(r"(?i)(--?(?:data(?:-raw|-binary)?|body|payload|message|input|prompt|content|header|cookie|authorization|command|script|expression)|-c|-H|-d)\s+(?:\"[^\"]*\"|'[^']*'|[^\s]+)")
+_URL_CREDENTIALS = re.compile(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@")
+_BEARER_CREDENTIALS = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
+_KNOWN_CREDENTIAL = re.compile(r"(?i)\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})\b")
+_PRIVATE_KEY = re.compile(r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
+
+
+def _safe_command(value: Any, working_directory: Path, repositories: tuple[Path, ...]) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return "comando iniciado"
+    value = _SECRET_ASSIGNMENT.sub(r"\1=<redactado>", value)
+    value = _SECRET_OPTION.sub(r"\1 <redactado>", value)
+    value = _COMMAND_VALUE_OPTION.sub(r"\1 <contenido oculto>", value)
+    value = _URL_CREDENTIALS.sub(r"\1<credenciales>@", value)
+    value = _BEARER_CREDENTIALS.sub("Bearer <redactado>", value)
+    value = _KNOWN_CREDENTIAL.sub("[credencial ocultada]", value)
+    value = _PRIVATE_KEY.sub("[clave privada ocultada]", value)
+    try:
+        parts = shlex.split(value)
+    except ValueError:
+        parts = value.split()
+    safe_parts = [_safe_path(part, working_directory, repositories) for part in parts[:24]]
+    summary = " ".join(safe_parts)
+    summary = _SECRET_ASSIGNMENT.sub(r"\1=<redactado>", summary)
+    summary = _SECRET_OPTION.sub(r"\1 <redactado>", summary)
+    summary = _COMMAND_VALUE_OPTION.sub(r"\1 <contenido oculto>", summary)
+    summary = _URL_CREDENTIALS.sub(r"\1<credenciales>@", summary)
+    summary = _BEARER_CREDENTIALS.sub("Bearer <redactado>", summary)
+    summary = _KNOWN_CREDENTIAL.sub("[credencial ocultada]", summary)
+    summary = _PRIVATE_KEY.sub("[clave privada ocultada]", summary)
+    summary = re.sub(r"[\x00-\x1f\x7f]", " ", summary)
+    if len(summary) > 240:
+        summary = summary[:237] + "..."
+    return summary or "comando iniciado"
+
+
+def _safe_path(value: str, working_directory: Path, repositories: tuple[Path, ...]) -> str:
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        candidate = working_directory / candidate
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return "[ruta]"
+    roots = sorted((working_directory, *repositories), key=lambda path: len(path.parts), reverse=True)
+    for root in roots:
+        try:
+            if resolved == root:
+                return "."
+            if resolved.is_relative_to(root):
+                return resolved.relative_to(root).as_posix()
+        except (OSError, RuntimeError):
+            continue
+    if candidate.is_absolute():
+        return "[ruta externa]"
+    return value[:160]
 
 
 def _classified_error(diagnostic: str, fallback: str) -> CodexError:

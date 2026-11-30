@@ -30,7 +30,7 @@ class DemoCliTests(unittest.TestCase):
         and (shutil.which("brave") or shutil.which("chromium")),
         "requiere Playwright y Brave/Chromium para la integración local",
     )
-    def test_local_web_demo_uses_mock_developer_and_finishes(self):
+    def test_local_web_demo_uses_progressive_simulation_and_finishes(self):
         result = subprocess.run(
             [sys.executable, "-m", "chatbridge", "--demo-web", "--headless"],
             cwd=PROJECT_ROOT,
@@ -40,7 +40,9 @@ class DemoCliTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("desarrollador simulado", result.stdout)
+        self.assertIn("[SIMULADO]", result.stdout)
+        self.assertIn("fase simulada 1/3", result.stdout)
+        self.assertIn("Respuesta final simulada:", result.stdout)
         self.assertIn("Intercambios completos: 2", result.stdout)
         self.assertIn("Motivo: PROJECT_FINISHED", result.stdout)
         self.assertEqual(result.stderr, "")

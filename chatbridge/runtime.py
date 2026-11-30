@@ -10,10 +10,11 @@ from urllib.parse import urlsplit
 
 from .browser import BrowserPageSelectors, BrowserSupervisor
 from .config import BrowserSupervisorConfig, ChatBridgeConfig, ConfigurationError
-from .codex import CodexAuthMode, CodexWorkspaceError, detect_codex_auth_mode, effective_cli_settings, validate_workspace
+from .codex import CodexAuthMode, CodexDeveloper, CodexWorkspaceError, detect_codex_auth_mode, effective_cli_settings, validate_workspace
 from .demo import demo_messages
 from .local_web import DEFAULT_LOCAL_MESSAGES, LocalSupervisorWeb
-from .mock import MockDeveloper, MockSupervisor
+from .mock import ProgressiveMockDeveloper, MockSupervisor
+from .progress import TerminalProgress
 from .session import SessionResult, SessionRunner, SessionState
 
 
@@ -113,10 +114,11 @@ async def _run_controlled(
         print(f"Intercambios completos: {result.completed_exchanges}")
         print(f"Estado final: {result.state.value}")
         print(f"Motivo: {result.reason}")
-        if result.shutdown_complete is False:
-            print("Cierre seguro: NO COMPLETADO")
-        elif result.shutdown_complete is True:
-            print("Cierre seguro: completado")
+        if result.shutdown_codex_complete is not None:
+            print(f"Cierre Codex: {'completado' if result.shutdown_codex_complete else 'NO COMPLETADO'}")
+            print(f"Entrega al supervisor: {'completada' if result.shutdown_report_delivered else 'NO COMPLETADA'}")
+            if result.shutdown_report_path is not None:
+                print(f"Copia privada recuperable: {result.shutdown_report_path}")
 
         if browser is not None and keep_visible_window and not browser.headless:
             if not sys.stdin.isatty():
@@ -149,10 +151,11 @@ async def run_local_web_demo(
         selectors=LOCAL_PAGE_SELECTORS,
         **options,
     )
-    developer = MockDeveloper()
-    runner = SessionRunner(config, supervisor, developer)
+    progress = TerminalProgress(simulated=True)
+    developer = ProgressiveMockDeveloper(progress.simulated_stage, progress.final_response)
+    runner = SessionRunner(config, supervisor, developer, progress_callback=progress.session)
     try:
-        print("Demostración web local de ChatBridge (127.0.0.1; desarrollador simulado)")
+        progress.session("Demostración web local en 127.0.0.1; las etapas y respuestas son simuladas")
         await supervisor.start()
         result = await _run_controlled(
             runner,
@@ -174,13 +177,19 @@ async def run_configured_session(config: ChatBridgeConfig) -> int:
         browser = None
     from .codex import CodexDeveloper
 
-    developer = CodexDeveloper(config, session_id=config.codex_conversation_id)
-    runner = SessionRunner(config, supervisor, developer)
+    progress = TerminalProgress()
+    developer = CodexDeveloper(
+        config,
+        session_id=config.codex_conversation_id,
+        progress_callback=progress.codex,
+        final_response_callback=progress.final_response,
+    )
+    runner = SessionRunner(config, supervisor, developer, progress_callback=progress.session)
     try:
         if browser is not None:
             await browser.start()
-        print("Ejecución configurada de ChatBridge")
-        print("Controles: SIGUSR1 pausa, SIGUSR2 reanuda, SIGTERM solicita cierre seguro.")
+        progress.session("Ejecución configurada de ChatBridge")
+        progress.session("Controles: SIGUSR1 pausa, SIGUSR2 reanuda, SIGTERM solicita cierre seguro.")
         result = await _run_controlled(runner, browser=browser, keep_visible_window=True)
         return 1 if result.state is SessionState.ERROR else 0
     finally:

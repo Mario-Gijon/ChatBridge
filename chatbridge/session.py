@@ -6,7 +6,9 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
+import os
 from pathlib import Path
+import secrets
 from typing import Protocol
 
 from .codex import CodexQuotaError
@@ -33,7 +35,17 @@ class SessionResult:
     state: SessionState
     completed_exchanges: int
     reason: str
-    shutdown_complete: bool | None = None
+    shutdown_codex_complete: bool | None = None
+    shutdown_report_delivered: bool | None = None
+    shutdown_report_path: Path | None = None
+
+    @property
+    def shutdown_complete(self) -> bool | None:
+        if self.shutdown_codex_complete is False or self.shutdown_report_delivered is False:
+            return False
+        if self.shutdown_codex_complete is None or self.shutdown_report_delivered is None:
+            return None
+        return self.shutdown_codex_complete and self.shutdown_report_delivered
 
 
 class SessionRunner:
@@ -44,6 +56,8 @@ class SessionRunner:
         developer: Developer,
         *,
         shutdown_prompt_path: Path | None = None,
+        shutdown_report_directory: Path | None = None,
+        progress_callback=None,
     ) -> None:
         self.config = config
         self.supervisor = supervisor
@@ -51,6 +65,8 @@ class SessionRunner:
         self.shutdown_prompt_path = shutdown_prompt_path or (
             Path(__file__).resolve().parent.parent / "prompts" / "safe_shutdown.md"
         )
+        self.shutdown_report_directory = shutdown_report_directory
+        self.progress_callback = progress_callback
         self.state = SessionState.WAITING_FOR_SUPERVISOR
         self.completed_exchanges = 0
         self._pause_requested = False
@@ -60,6 +76,9 @@ class SessionRunner:
         self._supervisor_reply_pending = False
         self._running = False
         self._shutdown_attempted = False
+        self._shutdown_codex_complete: bool | None = None
+        self._shutdown_report_delivered: bool | None = None
+        self._shutdown_report_path: Path | None = None
         self._terminal_result: SessionResult | None = None
 
     @property
@@ -121,6 +140,7 @@ class SessionRunner:
                         if self._safe_finish_requested:
                             return await self._finish_safely()
                         return self._paused("Pausa solicitada")
+                self._notify(f"Mensaje completo recibido · intercambio {self.completed_exchanges + 1}")
                 try:
                     message = parse_supervisor_message(incoming)
                 except ProtocolError as error:
@@ -132,11 +152,15 @@ class SessionRunner:
                     self._pending_message_text = incoming
                     return self._paused("Pausa solicitada antes de iniciar otro intercambio")
                 if message.kind is MessageKind.PROJECT_FINISHED:
+                    self._notify("El supervisor indicó PROJECT_FINISHED")
                     return self._finish(SessionState.FINISHED, "PROJECT_FINISHED")
                 if message.kind is MessageKind.REQUIRES_HUMAN:
+                    self._notify("El supervisor solicitó intervención humana")
                     return self._paused("REQUIRES_HUMAN")
 
                 self.state = SessionState.WAITING_FOR_DEVELOPER
+                exchange_number = self.completed_exchanges + 1
+                self._notify(f"Codex trabaja en el intercambio {exchange_number}")
                 try:
                     response = await self.developer.respond(message.content)
                     if not isinstance(response, str) or not response.strip():
@@ -153,6 +177,7 @@ class SessionRunner:
                     return await self._finish_safely()
 
                 self.state = SessionState.WAITING_FOR_SUPERVISOR
+                self._notify(f"Entregando respuesta completa del intercambio {exchange_number} al supervisor")
                 try:
                     await self.supervisor.send(response)
                 except Exception as error:
@@ -165,6 +190,7 @@ class SessionRunner:
 
                 self._supervisor_reply_pending = True
                 self.completed_exchanges += 1
+                self._notify(f"Respuesta entregada · intercambios completos: {self.completed_exchanges}")
                 limit = self.config.max_exchanges
                 if limit and self.completed_exchanges >= limit:
                     self._safe_finish_requested = True
@@ -177,6 +203,7 @@ class SessionRunner:
 
     async def _receive_or_control(self) -> str | None:
         self.state = SessionState.WAITING_FOR_SUPERVISOR
+        self._notify(f"Esperando al supervisor · intercambio {self.completed_exchanges + 1}")
         receive_task = asyncio.create_task(self._receive_complete_message())
         control_task = asyncio.create_task(self._control_changed.wait())
         try:
@@ -212,6 +239,7 @@ class SessionRunner:
         self._safe_finish_requested = False
         self._pause_requested = False
         self.state = SessionState.WAITING_FOR_DEVELOPER
+        self._notify("Cierre seguro iniciado; no se iniciarán nuevos hitos")
         try:
             prompt = self.shutdown_prompt_path.read_text(encoding="utf-8").strip()
             if not prompt:
@@ -219,6 +247,8 @@ class SessionRunner:
             report = await self.developer.respond(prompt)
             if not isinstance(report, str) or not report.strip():
                 raise ValueError("Codex no devolvió un informe final completo")
+            self._shutdown_codex_complete = True
+            self._notify("Codex completó el informe de cierre")
         except Exception as error:
             return self._shutdown_failure(error)
 
@@ -236,16 +266,24 @@ class SessionRunner:
         try:
             await self.supervisor.send(report)
         except Exception as error:
+            self._shutdown_report_delivered = False
+            self._shutdown_report_path = self._save_shutdown_report(report)
             return self._shutdown_failure(error, delivery_failed=True)
+        self._shutdown_report_delivered = True
+        self._notify("Informe de cierre entregado al supervisor")
         return self._finish(
             SessionState.FINISHED,
             "Finalización segura completada",
-            shutdown_complete=True,
+            shutdown_codex_complete=True,
+            shutdown_report_delivered=True,
         )
 
     def _shutdown_failure(self, error: Exception, *, delivery_failed: bool = False) -> SessionResult:
         if delivery_failed:
-            detail = "no se pudo entregar el informe final al supervisor"
+            if self._shutdown_report_path is not None:
+                detail = f"no se pudo entregar el informe final al supervisor; copia recuperable: {self._shutdown_report_path}"
+            else:
+                detail = "no se pudo entregar el informe final al supervisor ni guardar una copia recuperable"
         elif isinstance(error, CodexQuotaError):
             detail = "Codex agotó la cuota; el cierre no se ha completado"
         elif isinstance(error, ValueError):
@@ -255,11 +293,57 @@ class SessionRunner:
         return self._finish(
             SessionState.ERROR,
             f"Finalización segura incompleta: {detail}",
-            shutdown_complete=False,
+            shutdown_codex_complete=self._shutdown_codex_complete if self._shutdown_codex_complete is not None else False,
+            shutdown_report_delivered=self._shutdown_report_delivered,
+            shutdown_report_path=self._shutdown_report_path,
         )
+
+    def _save_shutdown_report(self, report: str) -> Path | None:
+        directory = self.shutdown_report_directory
+        if directory is None:
+            state_home_value = os.environ.get("XDG_STATE_HOME", "")
+            state_home = Path(state_home_value).expanduser() if state_home_value else Path.home() / ".local/state"
+            if not state_home.is_absolute():
+                state_home = Path.home() / ".local/state"
+            directory = state_home / "chatbridge" / "pending-shutdown"
+        try:
+            directory = directory.expanduser().resolve(strict=False)
+            repositories = tuple(path.resolve(strict=False) for path in self.config.authorized_repositories)
+            if any(directory == root or directory.is_relative_to(root) for root in repositories):
+                return None
+            app_state_directory = directory.parent
+            app_state_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if app_state_directory.is_symlink():
+                return None
+            os.chmod(app_state_directory, 0o700)
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if directory.is_symlink():
+                return None
+            os.chmod(directory, 0o700)
+            destination = directory / f"shutdown-{secrets.token_hex(12)}.md"
+            descriptor = os.open(
+                destination,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                output.write(report)
+                output.flush()
+                os.fsync(output.fileno())
+            return destination
+        except (OSError, UnicodeError):
+            return None
+
+    def _notify(self, message: str) -> None:
+        if self.progress_callback is not None:
+            try:
+                self.progress_callback(message)
+            except Exception:
+                pass
 
     def _paused(self, reason: str) -> SessionResult:
         self.state = SessionState.PAUSED
+        self._notify(f"Ejecución pausada · intercambios completos: {self.completed_exchanges}")
         return SessionResult(self.state, self.completed_exchanges, reason)
 
     def _finish(
@@ -267,10 +351,20 @@ class SessionRunner:
         state: SessionState,
         reason: str,
         *,
-        shutdown_complete: bool | None = None,
+        shutdown_codex_complete: bool | None = None,
+        shutdown_report_delivered: bool | None = None,
+        shutdown_report_path: Path | None = None,
     ) -> SessionResult:
         self.state = state
-        result = SessionResult(state, self.completed_exchanges, reason, shutdown_complete)
+        result = SessionResult(
+            state,
+            self.completed_exchanges,
+            reason,
+            shutdown_codex_complete,
+            shutdown_report_delivered,
+            shutdown_report_path,
+        )
+        self._notify(f"Estado final: {state.value}")
         if state in {SessionState.FINISHED, SessionState.ERROR}:
             self._terminal_result = result
         return result

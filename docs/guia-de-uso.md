@@ -23,6 +23,8 @@ La plantilla muestra estas opciones:
 
 El modo visible (`headless = false`) es el predeterminado. Una ejecución mantiene una única ventana, página y contexto de Playwright para todos los intercambios. No abre una ventana por mensaje ni solicita cambios de workspace. ChatBridge no usa APIs de foco, teclado, ratón o portapapeles globales. El compositor puede enfocar normalmente una ventana recién creada; el usuario puede cambiar el foco por su cuenta.
 
+Para mantener el terminal y el supervisor web en el workspace 5 de Hyprland, cambia allí manualmente antes de lanzar ChatBridge. La ventana del navegador se crea en el workspace activo según la política normal del compositor; organiza las ventanas con tus atajos de mosaico habituales. ChatBridge no ejecuta `hyprctl`, no cambia el workspace ni bloquea cambios de workspace mientras trabaja. La ventana creada puede recibir el foco inicial que Hyprland suele asignar.
+
 Sin `profile_directory`, cada ejecución comienza con un contexto nuevo que no conserva autenticación entre ejecuciones. El perfil persistente es opcional: usa una ruta dedicada, fuera de los repositorios autorizados, y nunca reutilices ni copies el perfil habitual de Brave/Chromium. Chromium puede guardar automáticamente datos del sitio, incluida una sesión autenticada; ChatBridge no lee ni exporta cookies, tokens o credenciales. Mantén esa carpeta privada y fuera de Git. No se automatiza el inicio de sesión.
 
 ## Comandos
@@ -104,4 +106,4 @@ Estas señales dependen del contrato real de la interfaz. Un selector configurad
 python -m unittest discover -v
 ```
 
-Las pruebas automatizadas no consumen cuota de IA. Las de Codex usan un ejecutable falso. Las pruebas del navegador requieren Playwright y Brave/Chromium, y prueban solo una página local. Consulta [ROADMAP.md](../ROADMAP.md) y [Hito 04](HITO-04.md), además de los informes de [Hito 00](HITO-00.md), [Hito 01](HITO-01.md), [Hito 02](HITO-02.md), [Hito 03](HITO-03.md) y [Hito 03B](HITO-03B.md).
+Las pruebas automatizadas no consumen cuota de IA. Las de Codex usan un ejecutable falso con eventos progresivos; las de navegador requieren Playwright y Brave/Chromium, y prueban solo una página local. Consulta [ROADMAP.md](../ROADMAP.md), [Hito 04](HITO-04.md) y [Hito 05](HITO-05.md), además de los informes de [Hito 00](HITO-00.md), [Hito 01](HITO-01.md), [Hito 02](HITO-02.md), [Hito 03](HITO-03.md) y [Hito 03B](HITO-03B.md).

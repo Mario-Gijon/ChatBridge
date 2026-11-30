@@ -2,7 +2,7 @@
 
 ChatBridge es un prototipo local en Python que coordina turnos entre un supervisor y Codex CLI. Recoge un encargo completo, lo pasa a Codex y devuelve la respuesta final al supervisor. Los turnos de Codex continúan en la misma conversación, con la configuración del CLI.
 
-La versión disponible incluye un supervisor simulado y una demo con una página web local. Son dos formas de probar el ciclo sin usar modelos ni consumir cuota. La conexión con el ChatGPT habitual sigue pendiente de una interfaz autorizada por el proveedor.
+La versión disponible incluye un supervisor simulado y una demo progresiva con una página web local. ChatBridge lee eventos JSONL del Codex CLI en vivo y enseña resúmenes filtrados en el terminal; solo envía al supervisor la respuesta final completa. Estas pruebas locales no usan modelos ni consumen cuota. La conexión con el ChatGPT habitual sigue pendiente de una interfaz autorizada por el proveedor.
 
 ## Prueba rápida
 
@@ -32,4 +32,5 @@ La [guía de uso](docs/guia-de-uso.md) explica el archivo TOML, la ejecución co
 
 - [config.example.toml](config.example.toml) es la plantilla de configuración local.
 - [Hito 04](docs/HITO-04.md) recoge lo que se validó con la demo local.
+- [Hito 05](docs/HITO-05.md) describe el progreso en vivo, la ejecución mientras se cambia de workspace y los límites de validación de escritorio.
 - [Roadmap](ROADMAP.md) muestra qué partes del proyecto siguen pendientes.

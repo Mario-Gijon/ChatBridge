@@ -87,6 +87,23 @@ if mode == "invalid_after_thread":
     raise SystemExit(0)
 
 thread_id = os.environ.get("CHATBRIDGE_FAKE_THREAD") or (args[-2] if resuming else "thread-123")
+if mode == "progressive":
+    def emit(event):
+        print(json.dumps(event), flush=True)
+        time.sleep(0.06)
+    emit({"type": "thread.started", "thread_id": thread_id})
+    emit({"type": "turn.started"})
+    emit({"type": "item.started", "item": {"type": "command_execution", "command": "TOKEN=PRIVATE_TOKEN curl --data 'PRIVATE_COMMAND_PAYLOAD' /tmp/private.txt", "status": "in_progress"}})
+    emit({"type": "item.updated", "item": {"type": "agent_message", "text": "PARTIAL_PRIVATE_TEXT"}})
+    sys.stderr.write("x" * 300000)
+    sys.stderr.flush()
+    emit({"type": "item.completed", "item": {"type": "command_execution", "command": "TOKEN=PRIVATE_TOKEN curl --data 'PRIVATE_COMMAND_PAYLOAD' /tmp/private.txt", "status": "completed", "exit_code": 0, "aggregated_output": "PRIVATE_COMMAND_OUTPUT"}})
+    emit({"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "src/new.py", "kind": "add"}]}})
+    emit({"type": "turn.completed"})
+    output.write_text("respuesta final completa", encoding="utf-8")
+    Path(os.environ["CHATBRIDGE_FAKE_EXITED"]).touch()
+    time.sleep(0.2)
+    raise SystemExit(0)
 events = [] if mode == "no_thread" else [{"type": "thread.started", "thread_id": thread_id}]
 events.extend((
     {"type": "turn.started"},
@@ -107,6 +124,7 @@ if mode == "empty_response":
 if mode == "failure_after_thread":
     print("synthetic post-event failure", file=sys.stderr)
     raise SystemExit(7)
+Path(os.environ["CHATBRIDGE_FAKE_EXITED"]).touch()
 '''
 
 
@@ -123,10 +141,12 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.prompt_file = self.root / "prompt.bin"
         self.calls_file = self.root / "calls.jsonl"
         self.started_file = self.root / "started"
+        self.exited_file = self.root / "exited"
         self.environment = {
             "CHATBRIDGE_FAKE_PROMPT": str(self.prompt_file),
             "CHATBRIDGE_FAKE_CALLS": str(self.calls_file),
             "CHATBRIDGE_FAKE_STARTED": str(self.started_file),
+            "CHATBRIDGE_FAKE_EXITED": str(self.exited_file),
             "CHATBRIDGE_FAKE_STATE": str(self.root / "state"),
             "CHATBRIDGE_FAKE_MODE": "success",
             "CHATBRIDGE_FAKE_THREAD": "thread-123",
@@ -328,6 +348,46 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
         response = await CodexDeveloper(self.config, executable=str(self.fake)).respond(prompt)
         self.assertEqual(self.prompt_file.read_bytes(), prompt.encode("utf-8"))
         self.assertEqual(response, "respuesta completa 🌉\nsegunda línea")
+
+    async def test_jsonl_progress_streams_safely_before_process_exit_and_final_response_after(self):
+        os.environ["CHATBRIDGE_FAKE_MODE"] = "progressive"
+        progress = []
+        progress_seen = asyncio.Event()
+        final_responses = []
+
+        def on_progress(event):
+            progress.append(event)
+            if event.category == "conversación":
+                progress_seen.set()
+
+        def on_final(response):
+            self.assertTrue(self.exited_file.exists())
+            final_responses.append(response)
+
+        developer = CodexDeveloper(
+            self.config,
+            executable=str(self.fake),
+            progress_callback=on_progress,
+            final_response_callback=on_final,
+        )
+        prompt = "un prompt multilínea\ncon todos sus datos"
+        task = asyncio.create_task(developer.respond(prompt))
+        await asyncio.wait_for(progress_seen.wait(), timeout=2)
+        self.assertFalse(task.done(), "los eventos deben llegar mientras Codex aún sigue activo")
+        self.assertEqual(developer.session_id, "thread-123")
+        response = await task
+
+        self.assertEqual(response, "respuesta final completa")
+        self.assertEqual(final_responses, [response])
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.prompt_file.read_bytes(), prompt.encode("utf-8"))
+        rendered = "\n".join(f"{event.category}: {event.detail}" for event in progress)
+        self.assertIn("Comando finalizado, código 0", rendered)
+        self.assertIn("src/new.py", rendered)
+        self.assertNotIn("PRIVATE_TOKEN", rendered)
+        self.assertNotIn("PRIVATE_COMMAND_PAYLOAD", rendered)
+        self.assertNotIn("PARTIAL_PRIVATE_TEXT", rendered)
+        self.assertNotIn("PRIVATE_COMMAND_OUTPUT", rendered)
 
     async def test_captures_id_and_resumes_same_conversation_with_context(self):
         developer = CodexDeveloper(self.config, executable=str(self.fake))

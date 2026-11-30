@@ -57,10 +57,7 @@ async def run_read_only_web_test(
         return 2
 
     print("Prueba local con supervisor loopback y Codex real: dos consultas breves, de solo lectura; pueden consumir cuota.")
-    if config.codex_conversation_id:
-        print("Se continuará el ID de conversación indicado en la configuración local.")
-    else:
-        print("Codex iniciará una conversación y la reanudará para el segundo turno.")
+    print("La prueba comenzará siempre una conversación experimental nueva y la reanudará solo para su segundo turno.")
     print(f"Modelo: {model}")
     print(f"Razonamiento: {effort}")
     print("Sandbox Codex: read-only. No se conectará ningún proveedor de chat externo.")
@@ -89,11 +86,12 @@ async def run_read_only_web_test(
             working_directory=experiment,
             codex_model=model,
             codex_reasoning_effort=effort,
+            codex_conversation_id=None,
             max_exchanges=0,
         )
         developer = CodexDeveloper(
             test_config,
-            session_id=config.codex_conversation_id,
+            session_id=None,
             executable=executable,
             read_only_test=True,
         )

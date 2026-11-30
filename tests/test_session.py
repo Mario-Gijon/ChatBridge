@@ -1,4 +1,5 @@
 import asyncio
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -300,12 +301,51 @@ class SessionControlTests(unittest.IsolatedAsyncioTestCase):
                 return "informe final"
 
         supervisor = BrokenSendSupervisor()
-        runner = SessionRunner(self.make_config(), supervisor, ClosingDeveloper())
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        recovery_directory = Path(temporary.name) / "pending-shutdown"
+        runner = SessionRunner(
+            self.make_config(),
+            supervisor,
+            ClosingDeveloper(),
+            shutdown_report_directory=recovery_directory,
+        )
         runner.request_safe_finish()
         result = await runner.run()
         self.assertEqual(result.state, SessionState.ERROR)
         self.assertFalse(result.shutdown_complete)
+        self.assertTrue(result.shutdown_codex_complete)
+        self.assertFalse(result.shutdown_report_delivered)
+        self.assertIsNotNone(result.shutdown_report_path)
+        self.assertEqual(result.shutdown_report_path.read_text(encoding="utf-8"), "informe final")
+        self.assertEqual(result.shutdown_report_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(recovery_directory.stat().st_mode & 0o777, 0o700)
         self.assertEqual(supervisor.attempts, 1)
+
+    async def test_shutdown_recovery_refuses_to_store_private_report_inside_repository(self):
+        class BrokenSendSupervisor(MockSupervisor):
+            async def send(self, message):
+                raise OSError("synthetic delivery failure")
+
+        class ClosingDeveloper:
+            async def respond(self, prompt):
+                return "informe final privado"
+
+        repository_state = Path.cwd() / "state" / "pending-shutdown-test"
+        runner = SessionRunner(
+            self.make_config(),
+            BrokenSendSupervisor([]),
+            ClosingDeveloper(),
+            shutdown_report_directory=repository_state,
+        )
+        runner.request_safe_finish()
+        result = await runner.run()
+
+        self.assertTrue(result.shutdown_codex_complete)
+        self.assertFalse(result.shutdown_report_delivered)
+        self.assertIsNone(result.shutdown_report_path)
+        self.assertFalse(repository_state.exists())
+        self.assertIn("ni guardar una copia", result.reason)
 
     async def test_same_developer_session_is_used_for_turns_and_shutdown(self):
         incoming = [prompt_message("uno"), "PROJECT_FINISHED"]

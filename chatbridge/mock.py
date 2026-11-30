@@ -39,3 +39,34 @@ class MockDeveloper:
         self.received_prompts.append(prompt)
         await asyncio.sleep(0)
         return f"Respuesta simulada {len(self.received_prompts)}:\n{prompt}"
+
+
+class ProgressiveMockDeveloper:
+    """Progreso visual deliberadamente simulado para la demo loopback."""
+
+    def __init__(self, progress_callback=None, final_response_callback=None, *, delay_seconds: float = 0.45) -> None:
+        self.received_prompts: list[str] = []
+        self.progress_callback = progress_callback
+        self.final_response_callback = final_response_callback
+        self.delay_seconds = delay_seconds
+
+    async def respond(self, prompt: str) -> str:
+        self.received_prompts.append(prompt)
+        for stage in (
+            "fase simulada 1/3: inicio de tarea",
+            "fase simulada 2/3: trabajo en curso",
+            "fase simulada 3/3: respuesta completa preparada",
+        ):
+            await asyncio.sleep(self.delay_seconds)
+            if self.progress_callback is not None:
+                try:
+                    self.progress_callback(stage)
+                except Exception:
+                    pass
+        response = f"Respuesta simulada {len(self.received_prompts)}:\n{prompt}"
+        if self.final_response_callback is not None:
+            try:
+                self.final_response_callback(response)
+            except Exception:
+                pass
+        return response

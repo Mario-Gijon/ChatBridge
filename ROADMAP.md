@@ -24,11 +24,11 @@ Implementar Codex CLI con subprocess asíncrono de Python, entrada multilínea p
 
 ## Hito 04 — Ciclo y controles
 
-**Completado con validación local.** Integra los adaptadores existentes con configuración de supervisor, Codex y ciclo; añade demo web de loopback con `MockDeveloper`, ejecución configurada con confirmación de cuota, límites opcionales, pausa, reanudación y cierre simulado de una sola llamada. El navegador visible es el modo preferido y conserva una sola ventana/página/contexto por ciclo; el headless es opcional. Se verificaron señales explícitas de respuesta completa, IDs estables, redirecciones, envíos duplicados y perfiles persistentes dedicados con páginas locales. No se conectó a un supervisor externo ni se ejecutó Codex real durante el hito. Véase [docs/HITO-04.md](docs/HITO-04.md).
+**Completado con validación local.** Integra los adaptadores existentes con configuración de supervisor, Codex y ciclo; añade demo web de loopback con desarrollador simulado, ejecución configurada con confirmación de cuota, límites opcionales, pausa, reanudación y cierre de una sola llamada. El navegador visible es el modo preferido y conserva una sola ventana/página/contexto por ciclo; el headless es opcional. Véase [docs/HITO-04.md](docs/HITO-04.md).
 
 ## Hito 05 — Ejecución en segundo plano y escritorio
 
-Ejecutar procesos sin bloquear la terminal ni cambiar foco, teclado, ratón o portapapeles. Probar de forma explícita el aislamiento por workspace cuando el acceso a Hyprland esté disponible.
+**Completado con pruebas locales.** El adaptador de Codex transmite resúmenes filtrados de JSONL al terminal, drena stdout/stderr durante la ejecución y solo entrega respuestas finales después de cerrar y validar el proceso. La demo web local muestra progreso simulado. No se manipulan foco, workspace, teclado, ratón ni portapapeles. El usuario prepara el workspace y cambia de workspace manualmente. El informe de cierre fallido queda recuperable en estado privado local; la integración de prueba inicia una conversación experimental nueva. No hubo consultas reales a Codex ni conexión a un servicio externo. Véase [docs/HITO-05.md](docs/HITO-05.md).
 
 ## Hito 06 — Proyectos y conversaciones autorizados
 
