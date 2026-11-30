@@ -1,14 +1,17 @@
-"""Punto de entrada: ``python -m chatbridge --demo``."""
+"""Comandos locales de ChatBridge."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 from pathlib import Path
 import sys
 
 from .config import ConfigurationError, default_config_path, load_config
 from .codex import run_read_only_test
 from .demo import main as run_demo
+from .integration import main_read_only_web_test
+from .runtime import main_configured_session, run_local_web_demo
 
 
 def main() -> int:
@@ -16,15 +19,29 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Prototipo local de intercambio ChatBridge")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--demo", action="store_true", help="ejecuta varios intercambios simulados")
+    modes.add_argument("--demo-web", action="store_true", help="integra una página local temporal con el desarrollador simulado")
     modes.add_argument(
         "--test-codex",
         action="store_true",
         help="consulta real opcional de solo lectura; pide confirmación antes de usar cuota",
     )
+    modes.add_argument(
+        "--test-web-codex",
+        action="store_true",
+        help="prueba local opcional de dos turnos con Codex real, sandbox read-only y confirmación de cuota",
+    )
+    modes.add_argument(
+        "--run",
+        action="store_true",
+        help="ejecuta la configuración con Codex real tras confirmación interactiva",
+    )
     parser.add_argument("--config", type=Path, help="archivo TOML local; por defecto config.toml o config.example.toml")
+    parser.add_argument("--headless", action="store_true", help="ejecuta --demo-web sin ventana visible")
     arguments = parser.parse_args()
-    if not arguments.demo and not arguments.test_codex:
-        parser.error("indica --demo o --test-codex")
+    if not any((arguments.demo, arguments.demo_web, arguments.test_codex, arguments.test_web_codex, arguments.run)):
+        parser.error("indica un comando: --demo, --demo-web, --test-codex, --test-web-codex o --run")
+    if arguments.headless and not arguments.demo_web:
+        parser.error("--headless solo se aplica a --demo-web")
 
     config_path = arguments.config or default_config_path(project_root)
     try:
@@ -34,6 +51,12 @@ def main() -> int:
         return 2
     if arguments.test_codex:
         return run_read_only_test(config)
+    if arguments.test_web_codex:
+        return main_read_only_web_test(config)
+    if arguments.run:
+        return main_configured_session(config)
+    if arguments.demo_web:
+        return asyncio.run(run_local_web_demo(config, force_headless=arguments.headless))
     return run_demo(config)
 
 

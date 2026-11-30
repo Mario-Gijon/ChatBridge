@@ -1,3 +1,5 @@
+import importlib.util
+import shutil
 import subprocess
 import sys
 import unittest
@@ -20,6 +22,26 @@ class DemoCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Intercambios completados: 3", result.stdout)
         self.assertIn("Estado final: finalizado", result.stdout)
+        self.assertIn("Motivo: PROJECT_FINISHED", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("playwright") is not None
+        and (shutil.which("brave") or shutil.which("chromium")),
+        "requiere Playwright y Brave/Chromium para la integración local",
+    )
+    def test_local_web_demo_uses_mock_developer_and_finishes(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "chatbridge", "--demo-web", "--headless"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("desarrollador simulado", result.stdout)
+        self.assertIn("Intercambios completos: 2", result.stdout)
         self.assertIn("Motivo: PROJECT_FINISHED", result.stdout)
         self.assertEqual(result.stderr, "")
 

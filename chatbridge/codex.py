@@ -211,6 +211,7 @@ class CodexDeveloper:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
                 )
             except FileNotFoundError as error:
                 raise CodexNotInstalledError("No se encontró Codex CLI en PATH") from error

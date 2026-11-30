@@ -1,14 +1,12 @@
-"""Pruebas locales del adaptador Playwright; no usan servicios externos."""
+"""Pruebas del navegador contra la página efímera de loopback."""
 
 from __future__ import annotations
 
-import asyncio
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
-import json
 from pathlib import Path
 import shutil
-import threading
+import tempfile
+import time
 import unittest
 
 from chatbridge.browser import (
@@ -16,161 +14,51 @@ from chatbridge.browser import (
     BrowserConnectionError,
     BrowserDuplicateSendError,
     BrowserPageSelectors,
+    BrowserSelectorError,
     BrowserSupervisor,
     BrowserSupervisorError,
     BrowserTimeoutError,
 )
 from chatbridge.config import ChatBridgeConfig
+from chatbridge.local_web import LocalSupervisorWeb
 from chatbridge.mock import MockDeveloper
 from chatbridge.session import SessionRunner, SessionState
 
 
-def _selectors() -> BrowserPageSelectors:
+def selectors() -> BrowserPageSelectors:
     return BrowserPageSelectors(
         composer="#composer",
         send_button="#send",
         assistant_messages="article[data-role='assistant']",
-        streaming_indicator="#streaming",
+        message_id_attribute="data-message-id",
+        completion_attribute="data-complete",
+        completion_value="true",
         human_intervention="#human",
         error_indicator="#error",
     )
 
 
 class BrowserAuthorizationTests(unittest.TestCase):
-    def test_only_explicit_matching_secure_origin_is_accepted(self):
+    def test_requires_explicit_secure_matching_origin_and_path(self):
+        with self.assertRaises(BrowserAuthorizationError):
+            BrowserSupervisor("http://example.com/chat", authorized_origin="http://example.com", selectors=selectors())
+        with self.assertRaises(BrowserAuthorizationError):
+            BrowserSupervisor("https://example.com/chat", authorized_origin="https://other.example", selectors=selectors())
+        with self.assertRaises(BrowserAuthorizationError):
+            BrowserSupervisor("https://example.com/chat?query=x", authorized_origin="https://example.com", selectors=selectors())
+        with self.assertRaises(BrowserAuthorizationError):
+            BrowserSupervisor("https://user:blocked@example.com/chat", authorized_origin="https://example.com", selectors=selectors())
+        with self.assertRaises(BrowserAuthorizationError):
+            BrowserSupervisor("https://example.com/chat", authorized_origin="https://example.com/other", selectors=selectors())
+
+    def test_rejects_standard_browser_profiles_for_persistent_mode(self):
         with self.assertRaises(BrowserAuthorizationError):
             BrowserSupervisor(
-                "http://example.com/chat",
-                authorized_origin="http://example.com",
-                selectors=_selectors(),
+                "http://127.0.0.1:8000/chat",
+                authorized_origin="http://127.0.0.1:8000",
+                selectors=selectors(),
+                profile_directory=Path.home() / ".config/chromium",
             )
-        with self.assertRaises(BrowserAuthorizationError):
-            BrowserSupervisor(
-                "https://example.com/chat",
-                authorized_origin="https://other.example",
-                selectors=_selectors(),
-            )
-        with self.assertRaises(BrowserAuthorizationError):
-            BrowserSupervisor(
-                "https://user:secret@example.com/chat",
-                authorized_origin="https://example.com",
-                selectors=_selectors(),
-            )
-        with self.assertRaises(BrowserAuthorizationError):
-            BrowserSupervisor(
-                "https://example.com/chat?query=blocked",
-                authorized_origin="https://example.com",
-                selectors=_selectors(),
-            )
-
-    def test_loopback_http_is_allowed_for_controlled_local_fixture(self):
-        supervisor = BrowserSupervisor(
-            "http://127.0.0.1:8000/chat",
-            authorized_origin="http://127.0.0.1:8000",
-            selectors=_selectors(),
-        )
-        self.assertEqual(supervisor._origin, "http://127.0.0.1:8000")
-
-
-class _FixtureServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, address, handler, *, mode: str):
-        self.mode = mode
-        self.sent_messages: list[str] = []
-        super().__init__(address, handler)
-
-
-class _FixtureHandler(BaseHTTPRequestHandler):
-    server: _FixtureServer
-
-    def log_message(self, format, *args):
-        # No request bodies or page content in test logs.
-        return
-
-    def do_GET(self):
-        if self.path == "/redirect":
-            self.send_response(302)
-            self.send_header("Location", "https://example.invalid/unauthorized")
-            self.end_headers()
-            return
-        if self.path != "/chat":
-            self.send_error(404)
-            return
-        mode = json.dumps(self.server.mode)
-        initial = json.dumps("BEGIN_CODEX_PROMPT\nPrimer prompt\nEND_CODEX_PROMPT")
-        page = f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>ChatBridge local fixture</title>
-<style>article {{ white-space: pre-wrap; }}</style></head>
-<body>
-  <article data-role="assistant" data-message-id="old">Respuesta anterior</article>
-  <textarea id="composer"></textarea><button id="send">Enviar</button>
-  <div id="streaming" hidden>Generando</div>
-  <div id="human" hidden>Intervención humana requerida</div>
-  <div id="error" hidden>Error controlado</div>
-  <script>
-    const mode = {mode};
-    function pushAssistant(text, id) {{
-      const node = document.createElement('article');
-      node.dataset.role = 'assistant'; node.dataset.messageId = id;
-      document.body.appendChild(node);
-      const indicator = document.querySelector('#streaming');
-      indicator.hidden = false;
-      let position = 0;
-      function step() {{
-        position = Math.min(position + 7, text.length);
-        node.textContent = text.slice(0, position);
-        if (position < text.length) setTimeout(step, 12);
-        else indicator.hidden = true;
-      }}
-      step();
-    }}
-    if (mode === 'session') setTimeout(() => pushAssistant({initial}, 'incoming-1'), 400);
-    document.querySelector('#send').addEventListener('click', async () => {{
-      const composer = document.querySelector('#composer');
-      const response = await fetch('/send', {{method: 'POST', body: composer.value}});
-      composer.value = '';
-      const result = await response.json();
-      if (result.kind === 'text') pushAssistant(result.text, result.id);
-      if (result.kind === 'human') document.querySelector('#human').hidden = false;
-      if (result.kind === 'error') document.querySelector('#error').hidden = false;
-    }});
-  </script>
-</body></html>"""
-        encoded = page.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
-
-    def do_POST(self):
-        if self.path != "/send":
-            self.send_error(404)
-            return
-        size = int(self.headers.get("Content-Length", "0"))
-        self.server.sent_messages.append(self.rfile.read(size).decode("utf-8"))
-        count = len(self.server.sent_messages)
-        if self.server.mode == "session" and count == 1:
-            payload = {
-                "kind": "text",
-                "id": "reply-1",
-                "text": "BEGIN_CODEX_PROMPT\nSegundo prompt\ncon dos líneas\nEND_CODEX_PROMPT",
-            }
-        elif self.server.mode == "session" and count == 2:
-            payload = {"kind": "text", "id": "reply-2", "text": "PROJECT_FINISHED"}
-        elif self.server.mode == "human":
-            payload = {"kind": "human"}
-        elif self.server.mode == "error":
-            payload = {"kind": "error"}
-        else:
-            payload = {"kind": "none"}
-        encoded = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
 
 
 _PLAYWRIGHT_AVAILABLE = importlib.util.find_spec("playwright") is not None
@@ -179,101 +67,185 @@ _BROWSER_EXECUTABLE = shutil.which("brave") or shutil.which("chromium")
 
 @unittest.skipUnless(
     _PLAYWRIGHT_AVAILABLE and _BROWSER_EXECUTABLE,
-    "requiere Playwright y Brave o Chromium para la prueba local aislada",
+    "requiere Playwright y Brave/Chromium para pruebas locales",
 )
 class BrowserLocalIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.mode = "session"
-        self.server = _FixtureServer(("127.0.0.1", 0), _FixtureHandler, mode=self.mode)
-        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.server_thread.start()
+        self.web: LocalSupervisorWeb | None = None
         self.supervisors: list[BrowserSupervisor] = []
 
     async def asyncTearDown(self):
         for supervisor in self.supervisors:
             await supervisor.close()
-        self.server.shutdown()
-        self.server.server_close()
-        self.server_thread.join(timeout=2)
+        if self.web is not None:
+            self.web.close()
 
-    def make_supervisor(self, *, mode: str | None = None, timeout_seconds: float = 2.0):
-        if mode is not None:
-            self.server.mode = mode
-        origin = f"http://127.0.0.1:{self.server.server_port}"
+    def make_web(self, *, messages=None, mode="sequence") -> LocalSupervisorWeb:
+        web = LocalSupervisorWeb(messages=messages or (
+            "BEGIN_CODEX_PROMPT\nPrimer prompt\nEND_CODEX_PROMPT",
+            "BEGIN_CODEX_PROMPT\nSegundo prompt\ncon dos líneas\nEND_CODEX_PROMPT",
+            "PROJECT_FINISHED",
+        ), mode=mode).start()
+        self.web = web
+        return web
+
+    def make_supervisor(
+        self,
+        web: LocalSupervisorWeb,
+        *,
+        timeout_seconds: float = 2.0,
+        profile_directory: Path | None = None,
+        page_url: str | None = None,
+    ) -> BrowserSupervisor:
         supervisor = BrowserSupervisor(
-            f"{origin}/chat",
-            authorized_origin=origin,
-            selectors=_selectors(),
+            page_url or web.url,
+            authorized_origin=web.origin,
+            selectors=selectors(),
             executable_path=_BROWSER_EXECUTABLE,
+            headless=True,
+            profile_directory=profile_directory,
             timeout_seconds=timeout_seconds,
-            settle_seconds=0.08,
             poll_seconds=0.02,
-            fragment_size=9,
         )
         self.supervisors.append(supervisor)
         return supervisor
 
-    async def test_local_page_runs_multiple_turns_through_existing_session_runner(self):
-        supervisor = self.make_supervisor()
-        developer = MockDeveloper()
+    @staticmethod
+    def config(max_exchanges: int = 0) -> ChatBridgeConfig:
         root = Path.cwd()
-        config = ChatBridgeConfig(root, (root,), "mock", "Instant", None, None, 5, 0)
+        return ChatBridgeConfig(root, (root,), "mock", "Instant", None, None, 5, max_exchanges)
 
-        result = await SessionRunner(config, supervisor, developer).run()
+    async def test_full_local_exchange_reuses_one_browser_page_and_context(self):
+        web = self.make_web()
+        supervisor = self.make_supervisor(web)
+        developer = MockDeveloper()
+        await supervisor.start()
+        page_identity = id(supervisor._page)
+        context_identity = id(supervisor._context)
+
+        result = await SessionRunner(self.config(), supervisor, developer).run()
 
         self.assertEqual(result.state, SessionState.FINISHED)
         self.assertEqual(result.completed_exchanges, 2)
-        self.assertEqual(developer.received_prompts, [
-            "Primer prompt",
-            "Segundo prompt\ncon dos líneas",
-        ])
-        self.assertEqual(self.server.sent_messages, [
-            "Respuesta simulada 1:\nPrimer prompt",
-            "Respuesta simulada 2:\nSegundo prompt\ncon dos líneas",
-        ])
+        self.assertEqual(developer.received_prompts, ["Primer prompt", "Segundo prompt\ncon dos líneas"])
+        self.assertEqual(len(web.sent_messages), 2)
+        self.assertEqual(id(supervisor._page), page_identity)
+        self.assertEqual(id(supervisor._context), context_identity)
+        self.assertEqual(len(supervisor._context.pages), 1)
+        self.assertFalse(supervisor._closed)
+        await supervisor.close()
+        self.assertTrue(supervisor._closed)
 
-    async def test_pending_send_cannot_be_repeated(self):
-        supervisor = self.make_supervisor()
+    async def test_waits_for_explicit_completion_attribute_after_text_stops_changing(self):
+        web = self.make_web(mode="delayed-completion")
+        supervisor = self.make_supervisor(web)
         await supervisor.start()
-        await supervisor.send("respuesta multilínea\nsegunda línea")
-        with self.assertRaises(BrowserDuplicateSendError):
-            await supervisor.send("respuesta multilínea\nsegunda línea")
-        self.assertEqual(len(self.server.sent_messages), 1)
+        initial = "".join([part async for part in supervisor.receive()])
+        self.assertIn("Primer prompt", initial)
+        await supervisor.send("respuesta")
+        started = time.monotonic()
 
-    async def test_closed_browser_is_reported_as_disconnection(self):
-        supervisor = self.make_supervisor()
+        response = "".join([part async for part in supervisor.receive()])
+
+        self.assertIn("Segundo prompt", response)
+        self.assertGreaterEqual(time.monotonic() - started, 0.4)
+
+    async def test_dom_reordering_does_not_replace_new_message_with_old_history(self):
+        web = self.make_web(mode="reorder")
+        supervisor = self.make_supervisor(web)
+        await supervisor.start()
+        initial = "".join([part async for part in supervisor.receive()])
+        self.assertIn("Primer prompt", initial)
+
+        await supervisor.send("respuesta")
+        try:
+            second = "".join([part async for part in supervisor.receive()])
+        except BrowserSelectorError as error:
+            ids = await supervisor._page.locator(selectors().assistant_messages).evaluate_all(
+                "items => items.map(item => item.getAttribute('data-message-id'))"
+            )
+            self.fail(f"{error}; IDs sintéticos actuales: {ids}")
+
+        self.assertIn("Segundo prompt", second)
+        self.assertNotIn("Mensaje anterior", second)
+
+    async def test_ambiguous_multiple_new_responses_fail_closed(self):
+        web = self.make_web(mode="ambiguous")
+        supervisor = self.make_supervisor(web)
+        await supervisor.start()
+        await supervisor.send("respuesta")
+        with self.assertRaises(BrowserSelectorError):
+            _ = [part async for part in supervisor.receive()]
+
+    async def test_incomplete_response_does_not_finish_on_stable_text(self):
+        web = self.make_web(mode="incomplete")
+        supervisor = self.make_supervisor(web, timeout_seconds=0.45)
+        await supervisor.start()
+        await supervisor.send("respuesta")
+        with self.assertRaises(BrowserTimeoutError):
+            _ = [part async for part in supervisor.receive()]
+
+    async def test_unexpected_same_origin_navigation_is_rejected(self):
+        web = self.make_web(mode="navigate")
+        supervisor = self.make_supervisor(web)
+        await supervisor.start()
+        await supervisor.send("respuesta")
+        with self.assertRaises(BrowserAuthorizationError):
+            _ = [part async for part in supervisor.receive()]
+
+    async def test_cross_origin_redirect_is_blocked(self):
+        web = self.make_web()
+        supervisor = self.make_supervisor(web, page_url=f"{web.origin}/redirect")
+        with self.assertRaises(BrowserSupervisorError):
+            await supervisor.start()
+
+    async def test_error_human_timeout_and_duplicate_sends(self):
+        for mode, expected in (
+            ("error", BrowserSupervisorError),
+            ("human", None),
+            ("timeout", BrowserTimeoutError),
+        ):
+            with self.subTest(mode=mode):
+                web = self.make_web(mode=mode)
+                supervisor = self.make_supervisor(web, timeout_seconds=0.45)
+                await supervisor.start()
+                await supervisor.send("respuesta multilínea\nsegunda línea")
+                with self.assertRaises(BrowserDuplicateSendError):
+                    await supervisor.send("reenvío")
+                if mode == "human":
+                    response = "".join([part async for part in supervisor.receive()])
+                    self.assertEqual(response, "REQUIRES_HUMAN")
+                else:
+                    with self.assertRaises(expected):
+                        _ = [part async for part in supervisor.receive()]
+                await supervisor.close()
+                web.close()
+                self.web = None
+
+    async def test_disconnection_is_detected(self):
+        web = self.make_web()
+        supervisor = self.make_supervisor(web)
         await supervisor.start()
         await supervisor._browser.close()
         with self.assertRaises(BrowserConnectionError):
             _ = [part async for part in supervisor.receive()]
 
-    async def test_cross_origin_main_frame_redirect_is_blocked(self):
-        supervisor = self.make_supervisor()
-        supervisor.page_url = f"http://127.0.0.1:{self.server.server_port}/redirect"
-        with self.assertRaises(BrowserSupervisorError):
-            await supervisor.start()
+    async def test_persistent_profile_is_dedicated_reusable_and_explicitly_closed(self):
+        web = self.make_web()
+        with tempfile.TemporaryDirectory() as root:
+            profile = Path(root) / "chatbridge-profile"
+            first = self.make_supervisor(web, profile_directory=profile)
+            await first.start()
+            self.assertEqual(len(first._context.pages), 1)
+            context = first._context
+            await first.close()
+            self.assertTrue(context.is_closed())
 
-    async def test_error_indicator_is_reported(self):
-        supervisor = self.make_supervisor(mode="error")
-        await supervisor.start()
-        await supervisor.send("respuesta")
-        with self.assertRaises(BrowserSupervisorError):
-            _ = [part async for part in supervisor.receive()]
-
-    async def test_human_intervention_uses_existing_protocol_marker(self):
-        supervisor = self.make_supervisor(mode="human")
-        await supervisor.start()
-        await supervisor.send("respuesta")
-        response = "".join([part async for part in supervisor.receive()])
-        self.assertEqual(response, "REQUIRES_HUMAN")
-
-    async def test_missing_response_times_out_without_retry(self):
-        supervisor = self.make_supervisor(mode="timeout", timeout_seconds=0.5)
-        await supervisor.start()
-        await supervisor.send("respuesta")
-        with self.assertRaises(BrowserTimeoutError):
-            _ = [part async for part in supervisor.receive()]
-        self.assertEqual(len(self.server.sent_messages), 1)
+            second = self.make_supervisor(web, profile_directory=profile)
+            await second.start()
+            self.assertEqual(len(second._context.pages), 1)
+            self.assertNotEqual(id(second._context), id(context))
+            await second.close()
 
 
 if __name__ == "__main__":

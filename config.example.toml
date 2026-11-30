@@ -8,10 +8,33 @@ authorized_repositories = ["."]
 adapter = "mock"
 model = "Instant"
 
+[supervisor.browser]
+# Solo se usan cuando adapter = "browser". La demostración web crea una página local temporal.
+url = "http://127.0.0.1:8765/chat"
+authorized_origin = "http://127.0.0.1:8765"
+timeout_seconds = 45
+headless = false
+executable_path = ""
+# Opcional, dedicado a ChatBridge y fuera de los repositorios autorizados.
+# Un contexto no persistente no conserva la autenticación entre ejecuciones.
+profile_directory = ""
+provider_automation_authorized = false
+
+[supervisor.browser.selectors]
+composer = "#composer"
+send_button = "#send"
+assistant_messages = "article[data-role='assistant']"
+message_id_attribute = "data-message-id"
+completion_attribute = "data-complete"
+completion_value = "true"
+human_intervention = "#human"
+error_indicator = "#error"
+
 [codex]
 # Cadena vacía: heredar el modelo y el razonamiento de la configuración local de Codex.
 model = ""
 reasoning_effort = ""
+conversation_id = ""
 
 [desktop]
 # Preferencia declarativa; este hito no mueve ventanas.

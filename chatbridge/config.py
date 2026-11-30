@@ -3,12 +3,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import ipaddress
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from .browser import BrowserPageSelectors, BrowserSupervisorError, BrowserSupervisor
 
 
 class ConfigurationError(ValueError):
     """Configuración ausente o inválida."""
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserSupervisorConfig:
+    page_url: str
+    authorized_origin: str
+    selectors: BrowserPageSelectors
+    timeout_seconds: float = 45.0
+    headless: bool = False
+    executable_path: str | None = None
+    profile_directory: Path | None = None
+    provider_automation_authorized: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,12 +38,14 @@ class ChatBridgeConfig:
     codex_reasoning_effort: str | None
     preferred_workspace: int
     max_exchanges: int
+    codex_conversation_id: str | None = None
+    browser: BrowserSupervisorConfig | None = None
 
 
 _ALLOWED_KEYS = {
     "project": {"working_directory", "authorized_repositories"},
-    "supervisor": {"adapter", "model"},
-    "codex": {"model", "reasoning_effort"},
+    "supervisor": {"adapter", "model", "browser"},
+    "codex": {"model", "reasoning_effort", "conversation_id"},
     "desktop": {"preferred_workspace"},
     "session": {"max_exchanges"},
 }
@@ -54,6 +73,116 @@ def _optional_string(section: dict[str, object], key: str, table: str) -> str | 
     if not isinstance(value, str):
         raise ConfigurationError(f"[{table}].{key} debe ser texto")
     return value.strip() or None
+
+
+def _positive_number(value: object, *, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"{label} debe ser un número positivo")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0:
+        raise ConfigurationError(f"{label} debe ser un número positivo")
+    return result
+
+
+def _local_web_origin(value: str) -> bool:
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme != "http" or not parsed.hostname:
+            return False
+        if parsed.hostname.lower() == "localhost":
+            return True
+        return ipaddress.ip_address(parsed.hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _browser_config(value: object, *, base: Path, repositories: tuple[Path, ...]) -> BrowserSupervisorConfig | None:
+    if not isinstance(value, dict):
+        raise ConfigurationError("[supervisor.browser] debe ser una tabla")
+    allowed = {
+        "url", "authorized_origin", "timeout_seconds", "headless", "executable_path",
+        "profile_directory", "provider_automation_authorized", "selectors",
+    }
+    unknown = set(value) - allowed
+    if unknown:
+        raise ConfigurationError("Clave no reconocida en [supervisor.browser]")
+
+    page_url = _optional_string(value, "url", "supervisor.browser")
+    authorized_origin = _optional_string(value, "authorized_origin", "supervisor.browser")
+    selectors_value = value.get("selectors", {})
+    if not isinstance(selectors_value, dict):
+        raise ConfigurationError("[supervisor.browser.selectors] debe ser una tabla")
+    selector_keys = {
+        "composer", "send_button", "assistant_messages", "message_id_attribute",
+        "completion_attribute", "completion_value", "human_intervention", "error_indicator",
+    }
+    if set(selectors_value) - selector_keys:
+        raise ConfigurationError("Clave no reconocida en [supervisor.browser.selectors]")
+
+    headless = value.get("headless", False)
+    provider_authorized = value.get("provider_automation_authorized", False)
+    if type(headless) is not bool or type(provider_authorized) is not bool:
+        raise ConfigurationError("headless y provider_automation_authorized deben ser booleanos")
+    timeout = _positive_number(value.get("timeout_seconds", 45.0), label="timeout_seconds")
+    executable = _optional_string(value, "executable_path", "supervisor.browser")
+    profile_text = _optional_string(value, "profile_directory", "supervisor.browser")
+    profile_directory = None
+    if profile_text is not None:
+        profile_directory = Path(profile_text).expanduser()
+        if not profile_directory.is_absolute():
+            profile_directory = base / profile_directory
+        profile_directory = profile_directory.resolve()
+        if any(
+            profile_directory == root
+            or profile_directory.is_relative_to(root)
+            or root.is_relative_to(profile_directory)
+            for root in repositories
+        ):
+            raise ConfigurationError("El perfil del navegador debe permanecer fuera de los repositorios")
+
+    selectors = None
+    if any(key in selectors_value for key in selector_keys):
+        required = (
+            "composer", "send_button", "assistant_messages", "message_id_attribute",
+            "completion_attribute", "completion_value",
+        )
+        missing = [key for key in required if key not in selectors_value]
+        if missing:
+            raise ConfigurationError("Faltan selectores o señal de finalización del supervisor web")
+        try:
+            selectors = BrowserPageSelectors(
+                composer=selectors_value["composer"],
+                send_button=selectors_value["send_button"],
+                assistant_messages=selectors_value["assistant_messages"],
+                message_id_attribute=selectors_value["message_id_attribute"],
+                completion_attribute=selectors_value["completion_attribute"],
+                completion_value=selectors_value["completion_value"],
+                human_intervention=selectors_value.get("human_intervention") or None,
+                error_indicator=selectors_value.get("error_indicator") or None,
+            )
+        except (TypeError, ValueError) as error:
+            raise ConfigurationError("La configuración de selectores web no es válida") from error
+
+    if not page_url and not authorized_origin and selectors is None:
+        return None
+    if page_url is None or authorized_origin is None or selectors is None:
+        raise ConfigurationError("URL, origen autorizado y selectores son obligatorios para el adaptador web")
+    if not provider_authorized and not _local_web_origin(authorized_origin):
+        raise ConfigurationError("La automatización externa requiere autorización explícita del proveedor")
+    try:
+        BrowserSupervisor(page_url, authorized_origin=authorized_origin, selectors=selectors)
+    except BrowserSupervisorError as error:
+        raise ConfigurationError("URL u origen del supervisor web no válidos") from error
+    return BrowserSupervisorConfig(
+        page_url,
+        authorized_origin,
+        selectors,
+        timeout,
+        headless,
+        executable,
+        profile_directory,
+        provider_authorized,
+    )
 
 
 def _resolve_directory(value: str, *, base: Path, label: str) -> Path:
@@ -113,11 +242,14 @@ def load_config(path: Path) -> ChatBridgeConfig:
 
     supervisor = sections["supervisor"]
     adapter = supervisor.get("adapter", "mock")
-    if adapter != "mock":
-        raise ConfigurationError("En el Hito 01 solo está disponible el adaptador supervisor 'mock'")
+    if adapter not in {"mock", "browser"}:
+        raise ConfigurationError("El adaptador supervisor debe ser 'mock' o 'browser'")
     supervisor_model = supervisor.get("model", "Instant")
     if not isinstance(supervisor_model, str) or not supervisor_model.strip():
         raise ConfigurationError("[supervisor].model debe ser texto no vacío")
+    browser = _browser_config(supervisor.get("browser", {}), base=config_path.parent, repositories=repositories)
+    if adapter == "browser" and browser is None:
+        raise ConfigurationError("El adaptador 'browser' requiere [supervisor.browser] completo")
 
     codex = sections["codex"]
     desktop = sections["desktop"]
@@ -139,6 +271,8 @@ def load_config(path: Path) -> ChatBridgeConfig:
             label="session.max_exchanges",
             allow_zero=True,
         ),
+        codex_conversation_id=_optional_string(codex, "conversation_id", "codex"),
+        browser=browser,
     )
 
 
