@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+config.toml
+config.local.toml
+.auth/
+auth.json
+**/auth.json
+*.pem
+*.p12
+*.key
+
+# Local state, logs, conversation traces, and browser data
+state/
+logs/
+sessions/
+run/
+runs/
+traces/
+*.log
+*.jsonl
+*.sqlite
+*.sqlite3
+*.db
+browser-data/
+browser-profile/
+.brave-profile/
+cookies.sqlite*
+Login\ Data
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/

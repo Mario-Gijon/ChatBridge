@@ -1,0 +1,14 @@
+# Plantilla sin secretos. ChatBridge aún no consume esta configuración.
+
+[session]
+# Valor de ejemplo; 0 representará sin límite cuando el ciclo se implemente.
+max_exchanges = 10
+
+[supervisor]
+# El Hito 01 usará un adaptador simulado local.
+adapter = "mock"
+
+[codex]
+# Vacíos: heredar el modelo y razonamiento configurados en Codex.
+model = ""
+reasoning_effort = ""
