@@ -5,14 +5,14 @@ from typing import Protocol
 
 
 class Supervisor(Protocol):
-    """Envía un mensaje y recibe texto progresivo del supervisor.
+    """Intercambio de mensajes de texto con un supervisor.
 
-    Las implementaciones concretas (por ejemplo, un simulador local) se
-    añadirán en hitos posteriores. Este contrato no presupone una API remota.
+    ``receive`` produce todos los fragmentos de un solo mensaje. El llamador
+    debe esperar a que termine el iterador y unirlos antes de procesar el texto.
     """
 
     async def send(self, message: str) -> None:
-        """Envía un mensaje al supervisor seleccionado."""
+        """Envía un único mensaje completo al supervisor seleccionado."""
 
     def receive(self) -> AsyncIterator[str]:
-        """Produce fragmentos de la respuesta hasta completar el turno."""
+        """Produce fragmentos de un mensaje hasta completar su recepción."""

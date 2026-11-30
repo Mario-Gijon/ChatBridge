@@ -1,0 +1,28 @@
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class DemoCliTests(unittest.TestCase):
+    def test_demo_runs_without_network_and_reports_completion(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "chatbridge", "--demo"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Intercambios completados: 3", result.stdout)
+        self.assertIn("Estado final: finalizado", result.stdout)
+        self.assertIn("Motivo: PROJECT_FINISHED", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

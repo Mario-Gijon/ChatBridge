@@ -8,11 +8,11 @@ Preparar el repositorio, detectar el entorno real, verificar las capacidades ofi
 
 ## Hito 01 — Diseño ejecutable y configuración local
 
-Definir el ciclo de intercambio y sus estados, validar la configuración local, y crear un supervisor simulado de consola para probar mensajes progresivos y recuperación sin conectarse a ChatGPT ni ejecutar Codex.
+Validar la configuración TOML local y completar un ciclo simulado de mensajes progresivos, límites y controles sin conectarse a ChatGPT ni ejecutar Codex. **Completado.**
 
 ## Hito 02 — Adaptador local de Codex
 
-Implementar una primera ejecución acotada mediante la interfaz oficial elegida, conservar el modelo y el razonamiento configurados, recuperar la respuesta completa y tratar errores, permisos y límites sin reintentos que cambien de modelo.
+Implementar Codex CLI con subprocess de Python, entrada multilínea por stdin, eventos JSONL, respuesta final completa y continuación por identificador. Preservar el modelo y razonamiento configurados; tratar errores, permisos y límites sin reintentos que cambien de modelo.
 
 ## Hito 03 — Supervisor autorizado
 

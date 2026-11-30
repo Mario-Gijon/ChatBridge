@@ -1,14 +1,22 @@
-# Plantilla sin secretos. ChatBridge aún no consume esta configuración.
+# Plantilla local sin credenciales. ChatBridge no guarda secretos.
 
-[session]
-# Valor de ejemplo; 0 representará sin límite cuando el ciclo se implemente.
-max_exchanges = 10
+[project]
+working_directory = "."
+authorized_repositories = ["."]
 
 [supervisor]
-# El Hito 01 usará un adaptador simulado local.
 adapter = "mock"
+model = "Instant"
 
 [codex]
-# Vacíos: heredar el modelo y razonamiento configurados en Codex.
+# Cadena vacía: heredar el modelo y el razonamiento de la configuración local de Codex.
 model = ""
 reasoning_effort = ""
+
+[desktop]
+# Preferencia declarativa; este hito no mueve ventanas.
+preferred_workspace = 5
+
+[session]
+# 0 deshabilita el límite; el demo termina por PROJECT_FINISHED.
+max_exchanges = 0
