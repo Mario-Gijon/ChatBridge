@@ -21,9 +21,9 @@ La plantilla muestra estas opciones:
 - `[supervisor.browser.selectors]`: campo, botón, mensajes, atributo de ID estable y atributo/valor que señalan que la respuesta está completa. Los selectores de error e intervención humana son opcionales.
 - `[session]`: máximo de intercambios. `0` significa que no hay límite.
 
-El modo visible (`headless = false`) es el predeterminado. Una ejecución mantiene una única ventana, página y contexto de Playwright para todos los intercambios. No abre una ventana por mensaje ni solicita cambios de workspace. ChatBridge no usa APIs de foco, teclado, ratón o portapapeles globales. El compositor puede enfocar normalmente una ventana recién creada; el usuario puede cambiar el foco por su cuenta.
+El modo visible (`headless = false`) es el predeterminado. Una ejecución mantiene una única ventana, página y contexto de Playwright para todos los intercambios. No abre una ventana por mensaje ni solicita cambios de workspace. El adaptador actualiza el campo de texto y activa el botón mediante eventos DOM, sin enfocar controles ni usar teclado, ratón o portapapeles globales. Una ventana recién creada todavía puede recibir el foco inicial que asigne el compositor; durante los intercambios el usuario puede cambiarlo por su cuenta.
 
-Para mantener el terminal y el supervisor web en el workspace 5 de Hyprland, cambia allí manualmente antes de lanzar ChatBridge. La ventana del navegador se crea en el workspace activo según la política normal del compositor; organiza las ventanas con tus atajos de mosaico habituales. ChatBridge no ejecuta `hyprctl`, no cambia el workspace ni bloquea cambios de workspace mientras trabaja. La ventana creada puede recibir el foco inicial que Hyprland suele asignar.
+Para mantener el terminal y el supervisor web en el workspace 5 de Hyprland, cambia allí manualmente antes de lanzar ChatBridge. La ventana del navegador se crea en el workspace activo según la política normal del compositor; organiza las ventanas con tus atajos de mosaico habituales. ChatBridge no cambia el workspace ni bloquea los cambios manuales. La prueba `--demo-web-long` se suscribe en modo de solo lectura al socket de eventos de Hyprland: imprime workspace y clase de la ventana activa, omite títulos y no guarda datos. No modifica la configuración del compositor.
 
 Sin `profile_directory`, cada ejecución comienza con un contexto nuevo que no conserva autenticación entre ejecuciones. El perfil persistente es opcional: usa una ruta dedicada, fuera de los repositorios autorizados, y nunca reutilices ni copies el perfil habitual de Brave/Chromium. Chromium puede guardar automáticamente datos del sitio, incluida una sesión autenticada; ChatBridge no lee ni exporta cookies, tokens o credenciales. Mantén esa carpeta privada y fuera de Git. No se automatiza el inicio de sesión.
 
@@ -48,6 +48,14 @@ Abre la página local de prueba y muestra tres etapas **simuladas** por intercam
 ```bash
 python -m chatbridge --demo-web --headless
 ```
+
+Para mantener actividad durante unos 60 segundos mientras cambias manualmente de workspace:
+
+```bash
+python -m chatbridge --demo-web-long
+```
+
+La prueba visible ejecuta diez intercambios loopback con cinco fases simuladas por respuesta y muestra los límites de cada operación. El observador correlaciona temporalmente los eventos que Hyprland expone, sin registrar títulos ni enviar órdenes. `python -m chatbridge --demo-web-long --headless` ejecuta la misma secuencia sin ventana; para comprobar que puedes quedarte en otro workspace usa el modo visible.
 
 ### Ejecución configurada con Codex real
 
@@ -100,10 +108,12 @@ La interfaz autorizada debe proporcionar IDs de mensaje únicos y estables, y un
 
 Estas señales dependen del contrato real de la interfaz. Un selector configurado incorrectamente no constituye una señal fiable; no se incluyen configuraciones para proveedores concretos.
 
+El envío DOM no genera eventos de teclado/ratón confiables del sistema. Algunas interfaces podrían requerir entrada confiable y no aceptar un `click()` DOM; en tal caso el adaptador debe detenerse. La compatibilidad visual se verifica solo con la página local controlada. La confirmación de que Hyprland mantiene otro workspace activo durante toda la prueba visible corresponde a una comprobación manual.
+
 ## Pruebas
 
 ```bash
 python -m unittest discover -v
 ```
 
-Las pruebas automatizadas no consumen cuota de IA. Las de Codex usan un ejecutable falso con eventos progresivos; las de navegador requieren Playwright y Brave/Chromium, y prueban solo una página local. Consulta [ROADMAP.md](../ROADMAP.md), [Hito 04](HITO-04.md) y [Hito 05](HITO-05.md), además de los informes de [Hito 00](HITO-00.md), [Hito 01](HITO-01.md), [Hito 02](HITO-02.md), [Hito 03](HITO-03.md) y [Hito 03B](HITO-03B.md).
+Las pruebas automatizadas no consumen cuota de IA. Las de Codex usan un ejecutable falso con eventos progresivos; las de navegador requieren Playwright y Brave/Chromium, y prueban solo una página local. Consulta [ROADMAP.md](../ROADMAP.md), [Hito 04](HITO-04.md), [Hito 05](HITO-05.md) y [Hito 05B](HITO-05B.md), además de los informes de [Hito 00](HITO-00.md), [Hito 01](HITO-01.md), [Hito 02](HITO-02.md) y [Hito 03B](HITO-03B.md).

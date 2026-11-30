@@ -14,6 +14,14 @@ python -m chatbridge --demo
 
 La demo intercambia tres encargos simulados y se detiene cuando el supervisor indica que el trabajo ha terminado.
 
+Para probar durante aproximadamente un minuto el cambio manual de workspace con actividad visible:
+
+```bash
+python -m chatbridge --demo-web-long
+```
+
+La prueba usa exclusivamente la página loopback y Codex simulado; imprime cada fase y observa cambios de workspace/foco de Hyprland sin enviar órdenes ni guardar títulos. Cambia de workspace manualmente varias veces durante los diez intercambios. Añade `--headless` para ejecutar la prueba local sin ventana.
+
 Para probar el adaptador web con una página temporal en tu propio equipo, prepara un entorno virtual con Playwright:
 
 ```bash
@@ -33,4 +41,5 @@ La [guía de uso](docs/guia-de-uso.md) explica el archivo TOML, la ejecución co
 - [config.example.toml](config.example.toml) es la plantilla de configuración local.
 - [Hito 04](docs/HITO-04.md) recoge lo que se validó con la demo local.
 - [Hito 05](docs/HITO-05.md) describe el progreso en vivo, la ejecución mientras se cambia de workspace y los límites de validación de escritorio.
+- [Hito 05B](docs/HITO-05B.md) documenta la causa del cambio involuntario de workspace, la mitigación local y la comprobación manual pendiente.
 - [Roadmap](ROADMAP.md) muestra qué partes del proyecto siguen pendientes.

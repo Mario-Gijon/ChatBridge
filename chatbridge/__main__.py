@@ -21,6 +21,11 @@ def main() -> int:
     modes.add_argument("--demo", action="store_true", help="ejecuta varios intercambios simulados")
     modes.add_argument("--demo-web", action="store_true", help="integra una página local temporal con el desarrollador simulado")
     modes.add_argument(
+        "--demo-web-long",
+        action="store_true",
+        help="prueba visible de ~60 s con actividad local y observación de workspace/foco",
+    )
+    modes.add_argument(
         "--test-codex",
         action="store_true",
         help="consulta real opcional de solo lectura; pide confirmación antes de usar cuota",
@@ -36,12 +41,24 @@ def main() -> int:
         help="ejecuta la configuración con Codex real tras confirmación interactiva",
     )
     parser.add_argument("--config", type=Path, help="archivo TOML local; por defecto config.toml o config.example.toml")
-    parser.add_argument("--headless", action="store_true", help="ejecuta --demo-web sin ventana visible")
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="ejecuta --demo-web o --demo-web-long sin ventana visible",
+    )
     arguments = parser.parse_args()
-    if not any((arguments.demo, arguments.demo_web, arguments.test_codex, arguments.test_web_codex, arguments.run)):
-        parser.error("indica un comando: --demo, --demo-web, --test-codex, --test-web-codex o --run")
-    if arguments.headless and not arguments.demo_web:
-        parser.error("--headless solo se aplica a --demo-web")
+    requested_mode = (
+        arguments.demo,
+        arguments.demo_web,
+        arguments.demo_web_long,
+        arguments.test_codex,
+        arguments.test_web_codex,
+        arguments.run,
+    )
+    if not any(requested_mode):
+        parser.error("indica un comando: --demo, --demo-web, --demo-web-long, --test-codex, --test-web-codex o --run")
+    if arguments.headless and not (arguments.demo_web or arguments.demo_web_long):
+        parser.error("--headless solo se aplica a --demo-web o --demo-web-long")
 
     config_path = arguments.config or default_config_path(project_root)
     try:
@@ -55,8 +72,14 @@ def main() -> int:
         return main_read_only_web_test(config)
     if arguments.run:
         return main_configured_session(config)
-    if arguments.demo_web:
-        return asyncio.run(run_local_web_demo(config, force_headless=arguments.headless))
+    if arguments.demo_web or arguments.demo_web_long:
+        return asyncio.run(
+            run_local_web_demo(
+                config,
+                force_headless=arguments.headless,
+                prolonged=arguments.demo_web_long,
+            )
+        )
     return run_demo(config)
 
 

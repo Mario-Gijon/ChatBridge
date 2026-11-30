@@ -44,19 +44,40 @@ class MockDeveloper:
 class ProgressiveMockDeveloper:
     """Progreso visual deliberadamente simulado para la demo loopback."""
 
-    def __init__(self, progress_callback=None, final_response_callback=None, *, delay_seconds: float = 0.45) -> None:
+    def __init__(
+        self,
+        progress_callback=None,
+        final_response_callback=None,
+        *,
+        delay_seconds: float = 0.45,
+        stage_count: int = 3,
+    ) -> None:
+        if delay_seconds < 0 or stage_count not in {3, 5}:
+            raise ValueError("La demo requiere una pausa no negativa y 3 o 5 fases")
         self.received_prompts: list[str] = []
         self.progress_callback = progress_callback
         self.final_response_callback = final_response_callback
         self.delay_seconds = delay_seconds
+        self.stage_count = stage_count
 
     async def respond(self, prompt: str) -> str:
         self.received_prompts.append(prompt)
-        for stage in (
-            "fase simulada 1/3: inicio de tarea",
-            "fase simulada 2/3: trabajo en curso",
-            "fase simulada 3/3: respuesta completa preparada",
-        ):
+        stages = (
+            (
+                "fase simulada 1/3: inicio de tarea",
+                "fase simulada 2/3: trabajo en curso",
+                "fase simulada 3/3: respuesta completa preparada",
+            )
+            if self.stage_count == 3
+            else (
+                "fase simulada 1/5: inicio del intercambio",
+                "fase simulada 2/5: preparando respuesta",
+                "fase simulada 3/5: trabajo en curso",
+                "fase simulada 4/5: actualizando progreso",
+                "fase simulada 5/5: respuesta completa preparada",
+            )
+        )
+        for stage in stages:
             await asyncio.sleep(self.delay_seconds)
             if self.progress_callback is not None:
                 try:

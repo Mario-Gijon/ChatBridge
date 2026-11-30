@@ -390,15 +390,43 @@ class BrowserSupervisor(Supervisor):
             send_button = self._page.locator(self.selectors.send_button)
             if await composer.count() != 1 or await send_button.count() != 1:
                 raise BrowserSelectorError("Los selectores deben identificar un campo y un botón")
+            if not await composer.is_visible():
+                raise BrowserSelectorError("El campo configurado no está visible")
             try:
-                await composer.fill(message)
+                await composer.evaluate(
+                    """(element, value) => {
+                        if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) {
+                            const setter = Object.getOwnPropertyDescriptor(
+                                Object.getPrototypeOf(element), 'value'
+                            )?.set;
+                            if (!setter) throw new Error('No hay setter de value');
+                            setter.call(element, value);
+                        } else if (element.isContentEditable) {
+                            element.textContent = value;
+                        } else {
+                            throw new Error('El compositor no es un campo de texto compatible');
+                        }
+                        element.dispatchEvent(new InputEvent('input', {
+                            bubbles: true,
+                            composed: true,
+                            inputType: 'insertText',
+                            data: value,
+                        }));
+                        element.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
+                    }""",
+                    message,
+                )
             except Exception as error:
-                raise BrowserSelectorError("No se pudo escribir en el campo configurado") from error
+                raise BrowserSelectorError("No se pudo actualizar el compositor sin enfocarlo") from error
 
-            # El resultado incierto del click conserva el estado pendiente.
+            if not await send_button.is_visible() or not await send_button.is_enabled():
+                raise BrowserSelectorError("El botón de envío no está visible o habilitado")
+
+            # DOM click no activa la ventana del sistema como un click de entrada.
+            # Si su resultado es incierto, el mensaje queda pendiente y no se repite.
             self._send_pending = True
             try:
-                await send_button.click()
+                await send_button.evaluate("button => button.click()")
             except Exception as error:
                 raise BrowserConnectionError("El envío no se pudo confirmar; no se repetirá") from error
 

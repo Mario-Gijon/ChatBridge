@@ -136,6 +136,24 @@ class BrowserLocalIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await supervisor.close()
         self.assertTrue(supervisor._closed)
 
+    async def test_send_updates_the_page_without_focusing_a_form_control(self):
+        web = self.make_web()
+        supervisor = self.make_supervisor(web)
+        await supervisor.start()
+        initial_active_element = await supervisor._page.evaluate(
+            "document.activeElement?.id || document.activeElement?.tagName"
+        )
+
+        await supervisor.send("mensaje multilínea\nsegunda línea")
+        final_active_element = await supervisor._page.evaluate(
+            "document.activeElement?.id || document.activeElement?.tagName"
+        )
+        self.assertEqual(final_active_element, initial_active_element)
+        self.assertNotEqual(final_active_element, "composer")
+        response = "".join([part async for part in supervisor.receive()])
+        self.assertIn("Segundo prompt", response)
+        self.assertEqual(web.sent_messages, ("mensaje multilínea\nsegunda línea",))
+
     async def test_waits_for_explicit_completion_attribute_after_text_stops_changing(self):
         web = self.make_web(mode="delayed-completion")
         supervisor = self.make_supervisor(web)

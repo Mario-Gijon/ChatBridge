@@ -12,6 +12,18 @@ DEFAULT_LOCAL_MESSAGES = (
     "BEGIN_CODEX_PROMPT\nSegunda tarea local: confirma que es otro turno de la misma sesión.\nEND_CODEX_PROMPT",
     "PROJECT_FINISHED",
 )
+LONG_DEMO_EXCHANGES = 10
+
+
+def long_demo_messages() -> tuple[str, ...]:
+    """Diez encargos deterministas para una prueba manual de aproximadamente un minuto."""
+    prompts = tuple(
+        "BEGIN_CODEX_PROMPT\n"
+        f"Tarea local simulada {number}/{LONG_DEMO_EXCHANGES}: responde con una línea de estado.\n"
+        "END_CODEX_PROMPT"
+        for number in range(1, LONG_DEMO_EXCHANGES + 1)
+    )
+    return (*prompts, "PROJECT_FINISHED")
 
 
 class _LocalHTTPServer(ThreadingHTTPServer):

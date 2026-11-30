@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
+import os
+from pathlib import Path
+import re
 import shutil
 import signal
 import sys
+import time
 from urllib.parse import urlsplit
 
 from .browser import BrowserPageSelectors, BrowserSupervisor
 from .config import BrowserSupervisorConfig, ChatBridgeConfig, ConfigurationError
 from .codex import CodexAuthMode, CodexDeveloper, CodexWorkspaceError, detect_codex_auth_mode, effective_cli_settings, validate_workspace
 from .demo import demo_messages
-from .local_web import DEFAULT_LOCAL_MESSAGES, LocalSupervisorWeb
+from .local_web import DEFAULT_LOCAL_MESSAGES, LocalSupervisorWeb, long_demo_messages
 from .mock import ProgressiveMockDeveloper, MockSupervisor
 from .progress import TerminalProgress
 from .session import SessionResult, SessionRunner, SessionState
@@ -28,6 +33,109 @@ LOCAL_PAGE_SELECTORS = BrowserPageSelectors(
     human_intervention="#human",
     error_indicator="#error",
 )
+
+
+class HyprlandEventMonitor:
+    """Observa cambios de workspace/foco por el socket de eventos, sin enviar órdenes."""
+
+    def __init__(self, *, started_at: float | None = None) -> None:
+        self.started_at = time.monotonic() if started_at is None else started_at
+        self._reader = None
+        self._writer = None
+        self._task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        instance = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        if not runtime_dir or not instance:
+            self._emit("socket de eventos no disponible; no se observarán cambios")
+            return
+        socket_path = Path(runtime_dir) / "hypr" / instance / ".socket2.sock"
+        if not socket_path.is_socket():
+            self._emit("socket de eventos no disponible; no se observarán cambios")
+            return
+        try:
+            self._reader, self._writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(str(socket_path)),
+                timeout=1.0,
+            )
+        except (OSError, TimeoutError):
+            self._emit("no se pudo abrir el socket de eventos; no se observarán cambios")
+            return
+        self._emit("observador Hyprland de solo lectura conectado")
+        self._task = asyncio.create_task(self._watch())
+
+    async def _watch(self) -> None:
+        try:
+            while self._reader is not None:
+                line = await self._reader.readline()
+                if not line:
+                    return
+                message = line.decode("utf-8", errors="replace").strip()
+                description = self._describe_event(message)
+                if description is not None:
+                    self._emit(description)
+        except asyncio.CancelledError:
+            raise
+        except OSError:
+            self._emit("el socket de eventos se desconectó")
+
+    @staticmethod
+    def _safe_class(value: str) -> str:
+        if re.fullmatch(r"[A-Za-z0-9._+-]{1,80}", value):
+            return value
+        return "<clase omitida>"
+
+    @staticmethod
+    def _safe_workspace(value: str) -> str:
+        if value.isdecimal():
+            return value
+        if value.startswith("name:") and value[5:].isdecimal():
+            return value[5:]
+        return "<workspace con nombre>"
+
+    @classmethod
+    def _describe_event(cls, message: str) -> str | None:
+        event, separator, payload = message.partition(">>")
+        if not separator:
+            return None
+        if event == "workspace":
+            return f"workspace activo: {cls._safe_workspace(payload)}"
+        if event == "workspacev2":
+            parts = payload.split(",", 1)
+            return f"workspace activo: {cls._safe_workspace(parts[0])}"
+        if event == "activewindow":
+            window_class = payload.split(",", 1)[0]
+            return f"ventana activa: clase {cls._safe_class(window_class)}"
+        if event == "urgent":
+            window_class = payload.split(",", 1)[0]
+            return f"evento urgent: clase {cls._safe_class(window_class)}"
+        if event == "focusedmon":
+            parts = payload.split(",", 1)
+            if len(parts) == 2:
+                return f"monitor/workspace activos: {cls._safe_workspace(parts[1])}"
+        return None
+
+    def _emit(self, message: str) -> None:
+        elapsed = timedelta(seconds=int(time.monotonic() - self.started_at))
+        print(f"[{elapsed}] [HYPRLAND] {message}", flush=True)
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        if self._writer is not None:
+            self._writer.close()
+            try:
+                await self._writer.wait_closed()
+            except OSError:
+                pass
+            self._writer = None
+            self._reader = None
 
 
 def _browser_options(settings: BrowserSupervisorConfig | None) -> dict[str, object]:
@@ -136,15 +244,19 @@ async def run_local_web_demo(
     config: ChatBridgeConfig,
     *,
     force_headless: bool = False,
+    prolonged: bool = False,
 ) -> int:
     """Integra página loopback y MockDeveloper sin llamadas de IA."""
     options = _browser_options(config.browser)
     if force_headless:
         options["headless"] = True
+    elif prolonged:
+        options["headless"] = False
     if not options["headless"] and not sys.stdin.isatty():
         print("La demostración visible necesita una terminal para cerrar explícitamente la ventana.", file=sys.stderr)
         return 2
-    web = LocalSupervisorWeb(DEFAULT_LOCAL_MESSAGES).start()
+    messages = long_demo_messages() if prolonged else DEFAULT_LOCAL_MESSAGES
+    web = LocalSupervisorWeb(messages).start()
     supervisor = BrowserSupervisor(
         web.url,
         authorized_origin=web.origin,
@@ -152,9 +264,28 @@ async def run_local_web_demo(
         **options,
     )
     progress = TerminalProgress(simulated=True)
-    developer = ProgressiveMockDeveloper(progress.simulated_stage, progress.final_response)
+    developer = ProgressiveMockDeveloper(
+        progress.simulated_stage,
+        progress.final_response,
+        delay_seconds=1.0 if prolonged else 0.45,
+        stage_count=5 if prolonged else 3,
+    )
     runner = SessionRunner(config, supervisor, developer, progress_callback=progress.session)
+    event_monitor = (
+        HyprlandEventMonitor(started_at=progress.started)
+        if prolonged and not options["headless"]
+        else None
+    )
     try:
+        if event_monitor is not None:
+            await event_monitor.start()
+            progress.session(
+                "Puedes cambiar de workspace manualmente durante la prueba; ChatBridge no los cambia"
+            )
+        if prolonged:
+            progress.session(
+                "Prueba prolongada (~60 s): 10 intercambios, cinco fases simuladas y actividad loopback"
+            )
         progress.session("Demostración web local en 127.0.0.1; las etapas y respuestas son simuladas")
         await supervisor.start()
         result = await _run_controlled(
@@ -164,6 +295,8 @@ async def run_local_web_demo(
         )
         return 1 if result.state is SessionState.ERROR else 0
     finally:
+        if event_monitor is not None:
+            await event_monitor.close()
         await supervisor.close()
         web.close()
 

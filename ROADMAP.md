@@ -30,6 +30,10 @@ Implementar Codex CLI con subprocess asíncrono de Python, entrada multilínea p
 
 **Completado con pruebas locales.** El adaptador de Codex transmite resúmenes filtrados de JSONL al terminal, drena stdout/stderr durante la ejecución y solo entrega respuestas finales después de cerrar y validar el proceso. La demo web local muestra progreso simulado. No se manipulan foco, workspace, teclado, ratón ni portapapeles. El usuario prepara el workspace y cambia de workspace manualmente. El informe de cierre fallido queda recuperable en estado privado local; la integración de prueba inicia una conversación experimental nueva. No hubo consultas reales a Codex ni conexión a un servicio externo. Véase [docs/HITO-05.md](docs/HITO-05.md).
 
+## Hito 05B — Corrección del foco involuntario
+
+**Implementado y validado localmente; confirmación manual pendiente.** El entorno informa `misc:focus_on_activate=true` y la ventana dedicada de Brave usa Wayland nativo. `BrowserSupervisor` ya no enfoca el compositor ni el botón mediante acciones Playwright de entrada; actualiza el campo y activa el botón desde el DOM. `--demo-web-long` ofrece diez intercambios simulados y registra, en memoria y solo lectura, eventos de workspace/foco de Hyprland. No se modifica la configuración global ni se instala una regla que afecte a otras ventanas de Brave. El usuario debe confirmar que puede permanecer en otro workspace durante la prueba visible. Véase [docs/HITO-05B.md](docs/HITO-05B.md).
+
 ## Hito 06 — Proyectos y conversaciones autorizados
 
 Permitir seleccionar proyectos nuevos o existentes, conversaciones nuevas o existentes y uno o más repositorios locales previamente autorizados.
