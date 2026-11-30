@@ -25,6 +25,7 @@ from .config import ChatBridgeConfig
 from .local_web import LocalSupervisorWeb
 from .runtime import LOCAL_PAGE_SELECTORS, _browser_options
 from .session import SessionRunner, SessionState
+from .terminal import sanitize_terminal_text
 
 
 async def run_read_only_web_test(
@@ -58,11 +59,13 @@ async def run_read_only_web_test(
 
     print("Prueba local con supervisor loopback y Codex real: dos consultas breves, de solo lectura; pueden consumir cuota.")
     print("La prueba comenzará siempre una conversación experimental nueva y la reanudará solo para su segundo turno.")
-    print(f"Modelo: {model}")
-    print(f"Razonamiento: {effort}")
+    safe_model = sanitize_terminal_text(model)
+    safe_effort = sanitize_terminal_text(effort)
+    print(f"Modelo: {safe_model}")
+    print(f"Razonamiento: {safe_effort}")
     print("Sandbox Codex: read-only. No se conectará ningún proveedor de chat externo.")
-    confirmation = f"PROBAR INTEGRACIÓN {model} {effort}"
-    print(f"Para confirmar expresamente el consumo posible de cuota, escribe exactamente: {confirmation}")
+    confirmation = f"PROBAR INTEGRACIÓN {safe_model} {safe_effort}"
+    print(f"Para confirmar expresamente el consumo posible de cuota, escribe exactamente: {sanitize_terminal_text(confirmation)}")
     try:
         answer = confirmation_input("> ")
     except (EOFError, KeyboardInterrupt):
@@ -141,13 +144,13 @@ async def run_read_only_web_test(
                     if not supervisor.headless:
                         await asyncio.to_thread(input, "Pulsa Enter cuando quieras cerrar la ventana local del navegador: ")
                     return 0
-            print(f"Prueba de integración incompleta: {result.reason}", file=sys.stderr)
+            print(f"Prueba de integración incompleta: {sanitize_terminal_text(result.reason)}", file=sys.stderr)
             return 1
         finally:
             await supervisor.close()
             web.close()
     except CodexError as error:
-        print(f"Prueba de integración fallida ({type(error).__name__}): {error}", file=sys.stderr)
+        print(f"Prueba de integración fallida ({type(error).__name__}): {sanitize_terminal_text(error)}", file=sys.stderr)
         return 1
     except OSError:
         print("Prueba de integración fallida al preparar el experimento local.", file=sys.stderr)

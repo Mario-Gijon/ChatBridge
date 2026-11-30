@@ -4,12 +4,21 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from chatbridge.__main__ import main
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class DemoCliTests(unittest.TestCase):
+    def test_setup_command_uses_the_private_configuration_path_without_loading_project_config(self):
+        with patch("sys.argv", ["chatbridge", "--setup", "--config", "/tmp/private/chatbridge.toml"]):
+            with patch("chatbridge.__main__.main_setup", return_value=0) as setup:
+                self.assertEqual(main(), 0)
+        setup.assert_called_once_with(Path("/tmp/private/chatbridge.toml"))
+
     def test_demo_runs_without_network_and_reports_completion(self):
         result = subprocess.run(
             [sys.executable, "-m", "chatbridge", "--demo"],

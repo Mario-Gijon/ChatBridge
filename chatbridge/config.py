@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import ipaddress
+import os
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -40,14 +41,19 @@ class ChatBridgeConfig:
     max_exchanges: int
     codex_conversation_id: str | None = None
     browser: BrowserSupervisorConfig | None = None
+    supervisor_conversation_mode: str = "existing"
+    startup_mode: str = "wait"
+    initial_prompt_file: Path | None = None
+    reference_documents: tuple[Path, ...] = ()
+    reference_images: tuple[Path, ...] = ()
 
 
 _ALLOWED_KEYS = {
-    "project": {"working_directory", "authorized_repositories"},
-    "supervisor": {"adapter", "model", "browser"},
+    "project": {"working_directory", "authorized_repositories", "reference_documents", "reference_images"},
+    "supervisor": {"adapter", "model", "browser", "conversation_mode"},
     "codex": {"model", "reasoning_effort", "conversation_id"},
     "desktop": {"preferred_workspace"},
-    "session": {"max_exchanges"},
+    "session": {"max_exchanges", "startup_mode", "initial_prompt_file"},
 }
 
 
@@ -65,6 +71,8 @@ def _required_string(section: dict[str, object], key: str, table: str) -> str:
     value = section.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ConfigurationError(f"[{table}].{key} debe ser texto no vacío")
+    if any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in value):
+        raise ConfigurationError(f"[{table}].{key} no puede contener caracteres de control")
     return value
 
 
@@ -72,6 +80,8 @@ def _optional_string(section: dict[str, object], key: str, table: str) -> str | 
     value = section.get(key, "")
     if not isinstance(value, str):
         raise ConfigurationError(f"[{table}].{key} debe ser texto")
+    if any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in value):
+        raise ConfigurationError(f"[{table}].{key} no puede contener caracteres de control")
     return value.strip() or None
 
 
@@ -114,7 +124,7 @@ def _browser_config(value: object, *, base: Path, repositories: tuple[Path, ...]
         raise ConfigurationError("[supervisor.browser.selectors] debe ser una tabla")
     selector_keys = {
         "composer", "send_button", "assistant_messages", "message_id_attribute",
-        "completion_attribute", "completion_value", "human_intervention", "error_indicator",
+        "completion_attribute", "completion_value", "history_ready", "human_intervention", "error_indicator",
     }
     if set(selectors_value) - selector_keys:
         raise ConfigurationError("Clave no reconocida en [supervisor.browser.selectors]")
@@ -144,7 +154,7 @@ def _browser_config(value: object, *, base: Path, repositories: tuple[Path, ...]
     if any(key in selectors_value for key in selector_keys):
         required = (
             "composer", "send_button", "assistant_messages", "message_id_attribute",
-            "completion_attribute", "completion_value",
+            "completion_attribute", "completion_value", "history_ready",
         )
         missing = [key for key in required if key not in selectors_value]
         if missing:
@@ -157,6 +167,7 @@ def _browser_config(value: object, *, base: Path, repositories: tuple[Path, ...]
                 message_id_attribute=selectors_value["message_id_attribute"],
                 completion_attribute=selectors_value["completion_attribute"],
                 completion_value=selectors_value["completion_value"],
+                history_ready=selectors_value["history_ready"],
                 human_intervention=selectors_value.get("human_intervention") or None,
                 error_indicator=selectors_value.get("error_indicator") or None,
             )
@@ -196,6 +207,30 @@ def _resolve_directory(value: str, *, base: Path, label: str) -> Path:
     if not resolved.is_dir():
         raise ConfigurationError(f"El valor configurado para {label} no es un directorio")
     return resolved
+
+
+def _resolve_file(value: str, *, base: Path, label: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = base / path
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ConfigurationError(f"No existe el archivo configurado para {label}") from error
+    if not resolved.is_file():
+        raise ConfigurationError(f"El valor configurado para {label} no es un archivo")
+    return resolved
+
+
+def _file_list(value: object, *, base: Path, label: str) -> tuple[Path, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ConfigurationError(f"{label} debe ser una lista de rutas de archivo")
+    files = tuple(_resolve_file(item, base=base, label=label) for item in value)
+    if len(set(files)) != len(files):
+        raise ConfigurationError(f"{label} contiene rutas duplicadas")
+    return files
 
 
 def _positive_integer(value: object, *, label: str, allow_zero: bool = False) -> int:
@@ -239,14 +274,25 @@ def load_config(path: Path) -> ChatBridgeConfig:
     )
     if len(set(repositories)) != len(repositories):
         raise ConfigurationError("La lista de repositorios autorizados contiene duplicados")
+    reference_documents = _file_list(
+        project.get("reference_documents"), base=config_path.parent, label="project.reference_documents"
+    )
+    reference_images = _file_list(
+        project.get("reference_images"), base=config_path.parent, label="project.reference_images"
+    )
 
     supervisor = sections["supervisor"]
     adapter = supervisor.get("adapter", "mock")
-    if adapter not in {"mock", "browser"}:
+    if not isinstance(adapter, str) or adapter not in {"mock", "browser"}:
         raise ConfigurationError("El adaptador supervisor debe ser 'mock' o 'browser'")
     supervisor_model = supervisor.get("model", "Instant")
     if not isinstance(supervisor_model, str) or not supervisor_model.strip():
         raise ConfigurationError("[supervisor].model debe ser texto no vacío")
+    if any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in supervisor_model):
+        raise ConfigurationError("[supervisor].model no puede contener caracteres de control")
+    supervisor_conversation_mode = supervisor.get("conversation_mode", "existing")
+    if not isinstance(supervisor_conversation_mode, str) or supervisor_conversation_mode not in {"new", "existing"}:
+        raise ConfigurationError("[supervisor].conversation_mode debe ser 'new' o 'existing'")
     browser = _browser_config(supervisor.get("browser", {}), base=config_path.parent, repositories=repositories)
     if adapter == "browser" and browser is None:
         raise ConfigurationError("El adaptador 'browser' requiere [supervisor.browser] completo")
@@ -254,6 +300,17 @@ def load_config(path: Path) -> ChatBridgeConfig:
     codex = sections["codex"]
     desktop = sections["desktop"]
     session = sections["session"]
+    startup_mode = session.get("startup_mode", "wait")
+    if not isinstance(startup_mode, str) or startup_mode not in {"wait", "initial_prompt", "initial_instruction"}:
+        raise ConfigurationError("[session].startup_mode no es válido")
+    initial_prompt_text = _optional_string(session, "initial_prompt_file", "session")
+    initial_prompt_file = (
+        _resolve_file(initial_prompt_text, base=config_path.parent, label="session.initial_prompt_file")
+        if initial_prompt_text is not None
+        else None
+    )
+    if startup_mode == "initial_prompt" and initial_prompt_file is None:
+        raise ConfigurationError("El modo initial_prompt requiere [session].initial_prompt_file")
 
     return ChatBridgeConfig(
         working_directory=working_directory,
@@ -273,12 +330,32 @@ def load_config(path: Path) -> ChatBridgeConfig:
         ),
         codex_conversation_id=_optional_string(codex, "conversation_id", "codex"),
         browser=browser,
+        supervisor_conversation_mode=supervisor_conversation_mode,
+        startup_mode=startup_mode,
+        initial_prompt_file=initial_prompt_file,
+        reference_documents=reference_documents,
+        reference_images=reference_images,
     )
 
 
 def default_config_path(project_root: Path) -> Path:
-    """Prefiere configuración local ignorada por Git y luego la plantilla."""
+    """Prefiere la configuración local de usuario, luego la heredada y la plantilla."""
+    user_config = setup_config_path()
+    if user_config.is_file():
+        return user_config
     local_config = Path.cwd() / "config.toml"
     if local_config.is_file():
         return local_config
     return project_root / "config.example.toml"
+
+
+def setup_config_path(override: Path | None = None) -> Path:
+    """Ruta de configuración privada; nunca se ubica dentro del proyecto objetivo."""
+    if override is not None:
+        path = Path(override).expanduser()
+        return Path(os.path.abspath(path if path.is_absolute() else Path.cwd() / path))
+    xdg_value = os.environ.get("XDG_CONFIG_HOME", "")
+    xdg_home = Path(xdg_value).expanduser() if xdg_value else Path.home() / ".config"
+    if not xdg_home.is_absolute():
+        xdg_home = Path.home() / ".config"
+    return xdg_home / "chatbridge" / "config.toml"

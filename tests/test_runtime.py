@@ -1,5 +1,7 @@
 import asyncio
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import io
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -7,9 +9,10 @@ from unittest.mock import patch
 
 from chatbridge.codex import CodexAuthMode
 from chatbridge.config import ChatBridgeConfig
+from chatbridge.browser import BrowserTimeoutError
 from chatbridge.integration import run_read_only_web_test
 from chatbridge.mock import MockSupervisor
-from chatbridge.runtime import main_configured_session
+from chatbridge.runtime import main_configured_session, run_configured_session
 
 
 def config() -> ChatBridgeConfig:
@@ -18,6 +21,37 @@ def config() -> ChatBridgeConfig:
 
 
 class RuntimeAuthorizationTests(unittest.TestCase):
+    def test_browser_start_failure_is_reported_without_a_traceback(self):
+        from dataclasses import replace
+
+        class FailedBrowser:
+            headless = True
+
+            def __init__(self):
+                self.closed = False
+
+            async def start(self):
+                raise BrowserTimeoutError("history_ready missing")
+
+            async def close(self):
+                self.closed = True
+
+        browser = FailedBrowser()
+        error_output = io.StringIO()
+        with (
+            patch("chatbridge.runtime.configured_browser", return_value=browser),
+            patch("chatbridge.codex.CodexDeveloper"),
+            redirect_stderr(error_output),
+        ):
+            result = asyncio.run(
+                run_configured_session(replace(config(), supervisor_adapter="browser"))
+            )
+
+        self.assertEqual(result, 1)
+        self.assertTrue(browser.closed)
+        self.assertIn("BrowserTimeoutError", error_output.getvalue())
+        self.assertNotIn("Traceback", error_output.getvalue())
+
     def test_run_refuses_noninteractive_use_before_codex_lookup(self):
         with patch("chatbridge.runtime.sys.stdin", SimpleNamespace(isatty=lambda: False)):
             with patch("chatbridge.runtime.shutil.which") as which:
@@ -27,16 +61,22 @@ class RuntimeAuthorizationTests(unittest.TestCase):
         which.assert_not_called()
 
     def test_run_requires_exact_model_confirmation_before_starting_session(self):
+        preview = io.StringIO()
         with patch("chatbridge.runtime.sys.stdin", SimpleNamespace(isatty=lambda: True)):
             with patch("chatbridge.runtime.shutil.which", return_value="/usr/bin/codex"):
                 with patch("chatbridge.runtime.validate_workspace", return_value=(Path.cwd(), (Path.cwd(),))):
                     with patch("chatbridge.runtime.detect_codex_auth_mode", return_value=CodexAuthMode.CHATGPT):
                         with patch("chatbridge.runtime.effective_cli_settings", return_value=("test-model", "high")):
-                            with patch("chatbridge.runtime.asyncio.run") as run:
+                            with patch("chatbridge.runtime.asyncio.run") as run, redirect_stdout(preview):
                                 result = main_configured_session(config(), confirmation_input=lambda _prompt: "no")
 
         self.assertEqual(result, 1)
         run.assert_not_called()
+        self.assertIn("Directorio de trabajo:", preview.getvalue())
+        self.assertIn("Repositorios autorizados:", preview.getvalue())
+        self.assertIn("Codex: modelo test-model; razonamiento high", preview.getvalue())
+        self.assertIn("Conversación Codex: iniciar un hilo nuevo", preview.getvalue())
+        self.assertIn("Límite de intercambios: sin límite", preview.getvalue())
 
     def test_web_codex_refuses_noninteractive_use_before_codex_lookup(self):
         with patch("chatbridge.integration.sys.stdin", SimpleNamespace(isatty=lambda: False)):

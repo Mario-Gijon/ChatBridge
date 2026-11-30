@@ -12,12 +12,14 @@ from .codex import run_read_only_test
 from .demo import main as run_demo
 from .integration import main_read_only_web_test
 from .runtime import main_configured_session, run_local_web_demo
+from .setup import main_setup
 
 
 def main() -> int:
     project_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Prototipo local de intercambio ChatBridge")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--setup", action="store_true", help="prepara o reutiliza una configuración local privada")
     modes.add_argument("--demo", action="store_true", help="ejecuta varios intercambios simulados")
     modes.add_argument("--demo-web", action="store_true", help="integra una página local temporal con el desarrollador simulado")
     modes.add_argument(
@@ -40,7 +42,7 @@ def main() -> int:
         action="store_true",
         help="ejecuta la configuración con Codex real tras confirmación interactiva",
     )
-    parser.add_argument("--config", type=Path, help="archivo TOML local; por defecto config.toml o config.example.toml")
+    parser.add_argument("--config", type=Path, help="archivo TOML privado; por defecto la configuración de usuario o la heredada local")
     parser.add_argument(
         "--headless",
         action="store_true",
@@ -48,6 +50,7 @@ def main() -> int:
     )
     arguments = parser.parse_args()
     requested_mode = (
+        arguments.setup,
         arguments.demo,
         arguments.demo_web,
         arguments.demo_web_long,
@@ -56,9 +59,12 @@ def main() -> int:
         arguments.run,
     )
     if not any(requested_mode):
-        parser.error("indica un comando: --demo, --demo-web, --demo-web-long, --test-codex, --test-web-codex o --run")
+        parser.error("indica un comando: --setup, --demo, --demo-web, --demo-web-long, --test-codex, --test-web-codex o --run")
     if arguments.headless and not (arguments.demo_web or arguments.demo_web_long):
         parser.error("--headless solo se aplica a --demo-web o --demo-web-long")
+
+    if arguments.setup:
+        return main_setup(arguments.config)
 
     config_path = arguments.config or default_config_path(project_root)
     try:

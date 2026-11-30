@@ -20,6 +20,7 @@ import tomllib
 from typing import Any, Callable, Mapping
 
 from .config import ChatBridgeConfig
+from .terminal import sanitize_terminal_text
 
 
 class CodexError(RuntimeError):
@@ -715,7 +716,7 @@ def run_read_only_test(
     try:
         cwd, repositories = validate_workspace(config)
     except CodexWorkspaceError as error:
-        print(str(error), file=sys.stderr)
+        print(sanitize_terminal_text(error), file=sys.stderr)
         return 2
     if detect_codex_auth_mode(
         executable,
@@ -730,11 +731,13 @@ def run_read_only_test(
         return 2
 
     print("La prueba hace dos consultas reales y puede consumir cuota de Codex. No compra créditos ni cambia ajustes globales.")
-    print(f"Modelo CLI: {model}")
-    print(f"Razonamiento CLI: {effort}")
+    safe_model = sanitize_terminal_text(model)
+    safe_effort = sanitize_terminal_text(effort)
+    print(f"Modelo CLI: {safe_model}")
+    print(f"Razonamiento CLI: {safe_effort}")
     print("Sandbox: solo lectura. El hilo persistirá en el almacenamiento local habitual de Codex para poder reanudarlo.")
-    confirmation = f"PROBAR {model} {effort}"
-    print(f"Para confirmar que ambos ajustes son los elegidos, escribe exactamente: {confirmation}")
+    confirmation = f"PROBAR {safe_model} {safe_effort}"
+    print(f"Para confirmar que ambos ajustes son los elegidos, escribe exactamente: {sanitize_terminal_text(confirmation)}")
     try:
         answer = confirmation_input("> ")
     except (EOFError, KeyboardInterrupt):
@@ -767,7 +770,7 @@ def run_read_only_test(
         print("Prueba completada: el segundo turno recuperó el valor del primero.")
         return 0
     except CodexError as error:
-        print(f"La prueba de Codex falló ({type(error).__name__}): {error}", file=sys.stderr)
+        print(f"La prueba de Codex falló ({type(error).__name__}): {sanitize_terminal_text(error)}", file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(experiment, ignore_errors=True)

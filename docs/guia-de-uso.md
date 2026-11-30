@@ -10,18 +10,36 @@ Un supervisor externo requiere HTTPS y autorización expresa del proveedor, adem
 
 ## Configuración
 
-Copia `config.example.toml` a `config.toml`. `config.toml` está excluido de Git; las rutas relativas se resuelven desde el archivo de configuración. También puedes pasar una ruta con `--config`.
+Ejecuta el asistente de preparación:
+
+```bash
+python -m chatbridge --setup
+```
+
+La primera vez pregunta por el directorio de trabajo, uno o varios repositorios autorizados, adaptadores, modelos, conversación Codex, límite, modo de navegador y forma de inicio. Si ya hay configuración, ofrece reutilizarla sin volver a introducir los datos; al editarla, sus valores sirven de respuesta predeterminada. En los campos opcionales, escribe `-` para vaciar el valor anterior. Se guarda fuera de Git en `$XDG_CONFIG_HOME/chatbridge/config.toml` o `~/.config/chatbridge/config.toml`, con permisos privados. `--config RUTA` elige otra ruta; el asistente rechaza destinos dentro de cualquier repositorio o del proyecto.
+
+No se crean archivos en el proyecto seleccionado y no se cambia su historial Git, ramas, remotos ni cambios existentes. Las rutas de trabajo y repositorios son comprobaciones operativas, no un sandbox: Codex mantiene su propia configuración de sandbox y aprobaciones. No se guarda ninguna credencial. La plantilla manual `config.example.toml` sigue disponible; las rutas relativas de archivos TOML se resuelven desde ese archivo. `--run` usa la configuración privada existente; `--config RUTA` también se aplica a los demás comandos.
 
 La plantilla muestra estas opciones:
 
-- `[project]`: directorio de trabajo y lista de repositorios autorizados.
-- `[codex]`: modelo, razonamiento e ID opcional de una conversación que se desea reanudar. Los valores vacíos heredan los valores efectivos del CLI.
-- `[supervisor]`: adaptador `mock` o `browser`.
+- `[project]`: directorio de trabajo, repositorios autorizados y, opcionalmente, referencias documentales/visuales por ruta. No se copian ni se analizan.
+- `[codex]`: modelo, razonamiento e ID opcional explícito de conversación que se desea reanudar. Los valores vacíos heredan los valores efectivos del CLI; sin ID explícito se inicia un hilo nuevo, nunca se selecciona la última conversación global.
+- `[supervisor]`: adaptador `mock` o `browser`, modelo previsto (Instant por defecto) y selección declarativa de conversación (`new`/`existing`). La interfaz web no cambia automáticamente ni el modelo ni la conversación.
 - `[supervisor.browser]`: URL y origen autorizados, timeout, modo visible/headless, ejecutable, perfil dedicado opcional y autorización expresa del proveedor.
-- `[supervisor.browser.selectors]`: campo, botón, mensajes, atributo de ID estable y atributo/valor que señalan que la respuesta está completa. Los selectores de error e intervención humana son opcionales.
-- `[session]`: máximo de intercambios. `0` significa que no hay límite.
+- `[supervisor.browser.selectors]`: campo, botón, mensajes, atributo de ID estable, señal de finalización y selector visible que confirma que terminó de cargar el historial inicial. Los selectores de error e intervención humana son opcionales. Si falta la señal de historial, el adaptador se detiene por timeout en vez de arriesgarse a ejecutar un mensaje antiguo.
+- `[session]`: máximo de intercambios (`0` ilimitado), política de inicio y, para el modo de prompt local, la ruta del archivo autorizado.
 
-El modo visible (`headless = false`) es el predeterminado. Una ejecución mantiene una única ventana, página y contexto de Playwright para todos los intercambios. No abre una ventana por mensaje ni solicita cambios de workspace. El adaptador actualiza el campo de texto y activa el botón mediante eventos DOM, sin enfocar controles ni usar teclado, ratón o portapapeles globales. Una ventana recién creada todavía puede recibir el foco inicial que asigne el compositor; durante los intercambios el usuario puede cambiarlo por su cuenta.
+### Elegir cómo inicia el ciclo
+
+El asistente muestra tres opciones explícitas:
+
+- **A — Esperar un mensaje nuevo.** El adaptador web espera la señal fiable de historial cargado, registra los IDs iniciales y espera un ID nuevo. No procesa mensajes del historial, aunque sean prompts completos.
+- **B — Usar un prompt local elegido.** ChatBridge lee el archivo seleccionado una vez y envía su contenido directamente a Codex como primer prompt. Solo guarda la ruta en la configuración; el contenido no se copia al repositorio ni se muestra en el resumen de ejecución.
+- **C — Pedir al supervisor que empiece.** ChatBridge envía una instrucción fija una sola vez y espera una respuesta nueva. El historial inicial se omite igual que en A.
+
+Los tres modos mantienen el mismo navegador y la misma página durante la ejecución. El modo `new`/`existing` del supervisor y su modelo son declarativos: abre o crea manualmente la conversación elegida y comprueba su modelo antes de ejecutar. ChatBridge no toma la última conversación global ni finge haber cambiado el modelo.
+
+El modo visible (`headless = false`) es el predeterminado. Una ejecución mantiene una única ventana, página y contexto de Playwright para todos los intercambios. No abre una ventana por mensaje ni solicita cambios de workspace. El adaptador actualiza el campo de texto y activa el botón mediante eventos DOM, sin enfocar controles ni usar teclado, ratón o portapapeles globales. Una ventana recién creada todavía puede recibir el foco inicial que asigne el compositor; durante los intercambios el usuario puede cambiarlo por su cuenta. En Hito 05B, el usuario confirmó que diez intercambios terminaron en 54 segundos mientras alternaba entre los workspaces 2 y 5, sin retorno involuntario al workspace 5.
 
 Para mantener el terminal y el supervisor web en el workspace 5 de Hyprland, cambia allí manualmente antes de lanzar ChatBridge. La ventana del navegador se crea en el workspace activo según la política normal del compositor; organiza las ventanas con tus atajos de mosaico habituales. ChatBridge no cambia el workspace ni bloquea los cambios manuales. La prueba `--demo-web-long` se suscribe en modo de solo lectura al socket de eventos de Hyprland: imprime workspace y clase de la ventana activa, omite títulos y no guarda datos. No modifica la configuración del compositor.
 
@@ -76,7 +94,7 @@ Ambos comandos requieren confirmación expresa de posible consumo de cuota. El s
 
 ## Controles de ejecución
 
-Durante `--run`, la terminal muestra el tiempo transcurrido, el número de intercambio, el estado del ciclo y eventos observables del Codex CLI: comandos iniciados, códigos de salida, rutas modificadas y errores. Los comandos se filtran para ocultar cadenas que parecen credenciales, y las rutas externas se reducen. No muestra prompts, contenido parcial de mensajes, razonamiento, salidas de comandos ni eventos JSONL sin filtrar. La respuesta se recoge de `--output-last-message` tras finalizar el proceso y validar `turn.completed`; solo entonces se entrega al supervisor. No se guardan registros del progreso. La respuesta final queda visible en el scrollback de la terminal.
+Durante `--run`, la terminal muestra el PID de ChatBridge, el tiempo transcurrido, el número de intercambio, el estado del ciclo y eventos observables del Codex CLI: comandos iniciados, códigos de salida, rutas modificadas y errores. Los comandos se filtran para ocultar cadenas que parecen credenciales, y las rutas externas se reducen. No muestra prompts, contenido parcial de mensajes, razonamiento, salidas de comandos ni eventos JSONL sin filtrar. Las secuencias ANSI/OSC y controles C0/C1 se eliminan de comandos, rutas, respuestas y otros textos dinámicos. Los filtros de credenciales son parciales, no una garantía de que no aparezcan secretos. La respuesta se recoge de `--output-last-message` tras finalizar el proceso y validar `turn.completed`; solo entonces se entrega al supervisor. No se guardan registros del progreso. La respuesta final queda visible en el scrollback de la terminal.
 
 En `--run`, `Ctrl+C` o `SIGTERM` pide una finalización segura: espera al Codex que ya trabaja, invoca una vez `prompts/safe_shutdown.md` y recoge el informe. Si ya se envió una respuesta al supervisor, consume su siguiente respuesta completa sin iniciar el prompt que contenga y luego intenta entregar el informe de cierre. No inicia otro prompt de implementación. El estado separa la generación del informe en Codex de su entrega al supervisor. Si Codex no puede generar el informe o falla la entrega, el cierre queda incompleto. Si solo falla la entrega, ChatBridge guarda una copia privada recuperable en `$XDG_STATE_HOME/chatbridge/pending-shutdown/` (o `~/.local/state/chatbridge/pending-shutdown/`) con permisos `0700` para el directorio y `0600` para el archivo. No reintenta automáticamente. Al alcanzar `max_exchanges` se usa el mismo cierre; con `0`, el ciclo sigue hasta `PROJECT_FINISHED` o una solicitud de cierre.
 
@@ -108,6 +126,8 @@ La interfaz autorizada debe proporcionar IDs de mensaje únicos y estables, y un
 
 Estas señales dependen del contrato real de la interfaz. Un selector configurado incorrectamente no constituye una señal fiable; no se incluyen configuraciones para proveedores concretos.
 
+El selector `history_ready` debe representar que la interfaz terminó de hidratar el historial, no un elemento genérico como `body`. ChatBridge espera a que se haga visible antes de tomar la instantánea inicial. Si la interfaz no ofrece esa señal, no es adecuada para iniciar el adaptador de forma segura.
+
 El envío DOM no genera eventos de teclado/ratón confiables del sistema. Algunas interfaces podrían requerir entrada confiable y no aceptar un `click()` DOM; en tal caso el adaptador debe detenerse. La compatibilidad visual se verifica solo con la página local controlada. La confirmación de que Hyprland mantiene otro workspace activo durante toda la prueba visible corresponde a una comprobación manual.
 
 ## Pruebas
@@ -116,4 +136,4 @@ El envío DOM no genera eventos de teclado/ratón confiables del sistema. Alguna
 python -m unittest discover -v
 ```
 
-Las pruebas automatizadas no consumen cuota de IA. Las de Codex usan un ejecutable falso con eventos progresivos; las de navegador requieren Playwright y Brave/Chromium, y prueban solo una página local. Consulta [ROADMAP.md](../ROADMAP.md), [Hito 04](HITO-04.md), [Hito 05](HITO-05.md) y [Hito 05B](HITO-05B.md), además de los informes de [Hito 00](HITO-00.md), [Hito 01](HITO-01.md), [Hito 02](HITO-02.md) y [Hito 03B](HITO-03B.md).
+Las pruebas automatizadas no consumen cuota de IA. Las de Codex usan un ejecutable falso con eventos progresivos; las de navegador requieren Playwright y Brave/Chromium, y prueban solo una página local. Consulta [ROADMAP.md](../ROADMAP.md), [Hito 04](HITO-04.md), [Hito 05](HITO-05.md), [Hito 05B](HITO-05B.md) y [Hito 06](HITO-06.md), además de los informes de [Hito 00](HITO-00.md), [Hito 01](HITO-01.md), [Hito 02](HITO-02.md) y [Hito 03B](HITO-03B.md).

@@ -54,6 +54,12 @@ class _LocalPageHandler(BaseHTTPRequestHandler):
 
         mode = json.dumps(self.server.mode)
         messages = json.dumps(self.server.messages, ensure_ascii=True).replace("<", "\\u003c")
+        history = (
+            "BEGIN_CODEX_PROMPT<br>Prompt antiguo del historial<br>END_CODEX_PROMPT"
+            if self.server.mode == "history-prompt"
+            else "Mensaje anterior del historial"
+        )
+        history_ready_hidden = "hidden" if self.server.mode == "late-history" else ""
         page = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>ChatBridge local supervisor</title>
 <style>
@@ -64,8 +70,9 @@ textarea {{ width: 100%; min-height: 6rem; }}
 </style></head><body>
 <h1>Supervisor local de ChatBridge</h1>
 <main id="transcript">
-  <article data-role="assistant" data-message-id="history-1" data-complete="true">Mensaje anterior del historial</article>
+  <article data-role="assistant" data-message-id="history-1" data-complete="true">{history}</article>
 </main>
+<div id="history-ready" {history_ready_hidden}>Historial cargado</div>
 <div id="progress" hidden>Respuesta en curso</div>
 <div id="human" hidden>REQUIRES_HUMAN</div>
 <div id="error" hidden>Error controlado</div>
@@ -75,6 +82,13 @@ textarea {{ width: 100%; min-height: 6rem; }}
   const mode = {mode};
   const incoming = {messages};
   let responseNumber = 0;
+  if (mode === 'late-history') {{
+    setTimeout(() => {{
+      const old = document.querySelector('[data-message-id="history-1"]');
+      old.textContent = "BEGIN_CODEX_PROMPT\\nPrompt antiguo del historial\\nEND_CODEX_PROMPT";
+      document.querySelector('#history-ready').hidden = false;
+    }}, 350);
+  }}
   function appendAssistant(text, id) {{
     const node = document.createElement('article');
     node.dataset.role = 'assistant';
@@ -157,7 +171,8 @@ textarea {{ width: 100%; min-height: 6rem; }}
                 "second": "Respuesta B",
             }
         else:
-            index = min(count, len(self.server.messages) - 1)
+            index = count - 1 if self.server.mode == "primed" else count
+            index = min(index, len(self.server.messages) - 1)
             payload = {"kind": "text", "id": f"incoming-{count + 1}", "text": self.server.messages[index]}
         body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
         self.send_response(200)

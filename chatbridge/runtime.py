@@ -19,7 +19,7 @@ from .codex import CodexAuthMode, CodexDeveloper, CodexWorkspaceError, detect_co
 from .demo import demo_messages
 from .local_web import DEFAULT_LOCAL_MESSAGES, LocalSupervisorWeb, long_demo_messages
 from .mock import ProgressiveMockDeveloper, MockSupervisor
-from .progress import TerminalProgress
+from .progress import TerminalProgress, sanitize_terminal_text
 from .session import SessionResult, SessionRunner, SessionState
 
 
@@ -30,6 +30,7 @@ LOCAL_PAGE_SELECTORS = BrowserPageSelectors(
     message_id_attribute="data-message-id",
     completion_attribute="data-complete",
     completion_value="true",
+    history_ready="#history-ready",
     human_intervention="#human",
     error_indicator="#error",
 )
@@ -169,6 +170,7 @@ async def _run_controlled(
     browser: BrowserSupervisor | None,
     keep_visible_window: bool,
 ) -> SessionResult:
+    print(f"PID ChatBridge: {os.getpid()}", flush=True)
     loop = asyncio.get_running_loop()
     controls_changed = asyncio.Event()
     registered: list[signal.Signals] = []
@@ -207,7 +209,7 @@ async def _run_controlled(
     try:
         result = await runner.run()
         while result.state is SessionState.PAUSED:
-            print(f"Ejecución pausada: {result.reason}")
+            print(f"Ejecución pausada: {sanitize_terminal_text(result.reason)}")
             if runner.state is not SessionState.PAUSED or runner.safe_finish_requested:
                 result = await runner.run()
                 continue
@@ -221,12 +223,12 @@ async def _run_controlled(
 
         print(f"Intercambios completos: {result.completed_exchanges}")
         print(f"Estado final: {result.state.value}")
-        print(f"Motivo: {result.reason}")
+        print(f"Motivo: {sanitize_terminal_text(result.reason)}")
         if result.shutdown_codex_complete is not None:
             print(f"Cierre Codex: {'completado' if result.shutdown_codex_complete else 'NO COMPLETADO'}")
             print(f"Entrega al supervisor: {'completada' if result.shutdown_report_delivered else 'NO COMPLETADA'}")
             if result.shutdown_report_path is not None:
-                print(f"Copia privada recuperable: {result.shutdown_report_path}")
+                print(f"Copia privada recuperable: {sanitize_terminal_text(result.shutdown_report_path)}")
 
         if browser is not None and keep_visible_window and not browser.headless:
             if not sys.stdin.isatty():
@@ -287,7 +289,11 @@ async def run_local_web_demo(
                 "Prueba prolongada (~60 s): 10 intercambios, cinco fases simuladas y actividad loopback"
             )
         progress.session("Demostración web local en 127.0.0.1; las etapas y respuestas son simuladas")
-        await supervisor.start()
+        try:
+            await supervisor.start()
+        except Exception as error:
+            print(f"La demostración local no pudo iniciar el navegador ({type(error).__name__}).", file=sys.stderr)
+            return 1
         result = await _run_controlled(
             runner,
             browser=supervisor,
@@ -301,7 +307,7 @@ async def run_local_web_demo(
         web.close()
 
 
-async def run_configured_session(config: ChatBridgeConfig) -> int:
+async def run_configured_session(config: ChatBridgeConfig, *, initial_prompt: str | None = None) -> int:
     if config.supervisor_adapter == "browser":
         supervisor = configured_browser(config)
         browser = supervisor
@@ -317,10 +323,20 @@ async def run_configured_session(config: ChatBridgeConfig) -> int:
         progress_callback=progress.codex,
         final_response_callback=progress.final_response,
     )
-    runner = SessionRunner(config, supervisor, developer, progress_callback=progress.session)
+    runner = SessionRunner(
+        config,
+        supervisor,
+        developer,
+        progress_callback=progress.session,
+        initial_prompt=initial_prompt,
+    )
     try:
         if browser is not None:
-            await browser.start()
+            try:
+                await browser.start()
+            except Exception as error:
+                print(f"No se pudo iniciar el supervisor web ({type(error).__name__}).", file=sys.stderr)
+                return 1
         progress.session("Ejecución configurada de ChatBridge")
         progress.session("Controles: SIGUSR1 pausa, SIGUSR2 reanuda, SIGTERM solicita cierre seguro.")
         result = await _run_controlled(runner, browser=browser, keep_visible_window=True)
@@ -343,6 +359,19 @@ def main_configured_session(
     if executable is None:
         print("Codex CLI no está instalado o no está en PATH.", file=sys.stderr)
         return 2
+    initial_prompt: str | None = None
+    if config.startup_mode == "initial_prompt":
+        if config.initial_prompt_file is None:
+            print("Falta el archivo del prompt inicial seleccionado.", file=sys.stderr)
+            return 2
+        try:
+            initial_prompt = config.initial_prompt_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            print("No se pudo leer el archivo del prompt inicial seleccionado.", file=sys.stderr)
+            return 2
+        if not initial_prompt.strip():
+            print("El archivo del prompt inicial está vacío.", file=sys.stderr)
+            return 2
     try:
         cwd, repositories = validate_workspace(config)
     except CodexWorkspaceError as error:
@@ -360,7 +389,14 @@ def main_configured_session(
         print("No se pudieron determinar el modelo y el razonamiento efectivos.", file=sys.stderr)
         return 2
 
-    confirmation = f"EJECUTAR {model} {effort}"
+    start_labels = {
+        "wait": "ESPERAR MENSAJE NUEVO",
+        "initial_prompt": "INICIO PROMPT LOCAL",
+        "initial_instruction": "INICIO INSTRUCCIÓN SUPERVISOR",
+    }
+    safe_model = sanitize_terminal_text(model)
+    safe_effort = sanitize_terminal_text(effort)
+    confirmation = f"EJECUTAR {safe_model} {safe_effort} {start_labels.get(config.startup_mode, 'INICIO NO VÁLIDO')}"
     if config.supervisor_adapter == "browser" and config.browser is not None:
         if not config.browser.headless and not sys.stdin.isatty():
             print("El modo visible requiere terminal para cerrar la ventana explícitamente.", file=sys.stderr)
@@ -372,12 +408,42 @@ def main_configured_session(
                 return 2
             confirmation = f"{confirmation} AUTORIZO AUTOMATIZACIÓN {hostname}"
 
-    print("La sesión real ejecutará Codex con la configuración autorizada y puede consumir cuota.")
-    print(f"Modelo: {model}; razonamiento: {effort}")
+    print("La sesión real ejecutará Codex con esta configuración y puede consumir cuota.")
+    print(f"Directorio de trabajo: {sanitize_terminal_text(cwd)}")
+    print("Repositorios autorizados:")
+    for repository in repositories:
+        print(f"  - {sanitize_terminal_text(repository)}")
+    print(f"Codex: modelo {sanitize_terminal_text(model)}; razonamiento {sanitize_terminal_text(effort)}")
+    if config.codex_conversation_id:
+        print(f"Conversación Codex: continuar ID explícito {sanitize_terminal_text(config.codex_conversation_id)}")
+    else:
+        print("Conversación Codex: iniciar un hilo nuevo")
+    print(f"Límite de intercambios: {config.max_exchanges or 'sin límite'}")
+    start_summary = {
+        "wait": "esperar un mensaje nuevo; omitir historial anterior",
+        "initial_prompt": f"procesar una vez el prompt local {sanitize_terminal_text(config.initial_prompt_file or '')}",
+        "initial_instruction": "enviar una vez una instrucción al supervisor y esperar su siguiente mensaje",
+    }
+    print(f"Inicio: {start_summary.get(config.startup_mode, 'modo no válido')}")
+    print(
+        f"Supervisor: adaptador {sanitize_terminal_text(config.supervisor_adapter)}, "
+        f"conversación {sanitize_terminal_text(config.supervisor_conversation_mode)} (declarativo), "
+        f"modelo previsto {sanitize_terminal_text(config.supervisor_model)} (no se cambia en la interfaz)"
+    )
+    print(
+        f"Workspace preferido: {config.preferred_workspace} (declarativo; ChatBridge no mueve ventanas)"
+    )
+    if config.reference_documents or config.reference_images:
+        print(
+            f"Referencias declaradas: {len(config.reference_documents)} documentos, "
+            f"{len(config.reference_images)} imágenes; no se copian ni interpretan"
+        )
+    print("La lista de repositorios valida rutas; no sustituye el sandbox ni las aprobaciones de Codex.")
     if config.supervisor_adapter == "browser":
-        print(f"Supervisor web configurado: {config.browser.authorized_origin}")
+        print(f"Supervisor web configurado: {sanitize_terminal_text(config.browser.authorized_origin)}")
+        print("La conversación nueva/existente no se selecciona automáticamente; verifica la página configurada.")
         print("Confirma solo si el proveedor autoriza expresamente esta automatización.")
-    print(f"Escribe exactamente: {confirmation}")
+    print(f"Escribe exactamente: {sanitize_terminal_text(confirmation)}")
     try:
         answer = confirmation_input("> ")
     except (EOFError, KeyboardInterrupt):
@@ -386,4 +452,4 @@ def main_configured_session(
     if answer != confirmation:
         print("La confirmación no coincide; no se inició Codex.", file=sys.stderr)
         return 1
-    return asyncio.run(run_configured_session(config))
+    return asyncio.run(run_configured_session(config, initial_prompt=initial_prompt))

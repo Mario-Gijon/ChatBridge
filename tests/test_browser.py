@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import importlib.util
 from pathlib import Path
 import shutil
@@ -22,7 +23,7 @@ from chatbridge.browser import (
 from chatbridge.config import ChatBridgeConfig
 from chatbridge.local_web import LocalSupervisorWeb
 from chatbridge.mock import MockDeveloper
-from chatbridge.session import SessionRunner, SessionState
+from chatbridge.session import INITIAL_SUPERVISOR_INSTRUCTION, SessionRunner, SessionState
 
 
 def selectors() -> BrowserPageSelectors:
@@ -33,6 +34,7 @@ def selectors() -> BrowserPageSelectors:
         message_id_attribute="data-message-id",
         completion_attribute="data-complete",
         completion_value="true",
+        history_ready="#history-ready",
         human_intervention="#human",
         error_indicator="#error",
     )
@@ -135,6 +137,82 @@ class BrowserLocalIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(supervisor._closed)
         await supervisor.close()
         self.assertTrue(supervisor._closed)
+
+    async def test_wait_mode_ignores_a_complete_prompt_in_existing_browser_history(self):
+        old_prompt = "BEGIN_CODEX_PROMPT\nPrompt antiguo del historial\nEND_CODEX_PROMPT"
+        web = self.make_web(messages=("PROJECT_FINISHED",), mode="history-prompt")
+        supervisor = self.make_supervisor(web, timeout_seconds=0.4)
+        developer = MockDeveloper()
+        await supervisor.start()
+
+        result = await SessionRunner(replace(self.config(), startup_mode="wait"), supervisor, developer).run()
+
+        self.assertEqual(result.state, SessionState.ERROR)
+        self.assertIn("BrowserTimeoutError", result.reason)
+        self.assertEqual(developer.received_prompts, [])
+        self.assertEqual(web.sent_messages, ())
+        self.assertNotIn(old_prompt, developer.received_prompts)
+
+    async def test_wait_mode_waits_for_history_ready_before_registering_existing_messages(self):
+        web = self.make_web(messages=("PROJECT_FINISHED",), mode="late-history")
+        supervisor = self.make_supervisor(web, timeout_seconds=1.5)
+        developer = MockDeveloper()
+        started = time.monotonic()
+        await supervisor.start()
+
+        result = await SessionRunner(replace(self.config(), startup_mode="wait"), supervisor, developer).run()
+
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        self.assertEqual(result.state, SessionState.ERROR)
+        self.assertEqual(developer.received_prompts, [])
+        self.assertEqual(web.sent_messages, ())
+
+    async def test_missing_history_ready_signal_fails_closed(self):
+        from dataclasses import replace as dataclass_replace
+
+        web = self.make_web()
+        supervisor = self.make_supervisor(web, timeout_seconds=0.25)
+        supervisor.selectors = dataclass_replace(selectors(), history_ready="#missing-ready")
+
+        with self.assertRaises(BrowserTimeoutError):
+            await supervisor.start()
+
+    async def test_selected_prompt_runs_once_while_existing_history_is_skipped(self):
+        web = self.make_web(messages=("PROJECT_FINISHED",), mode="primed")
+        supervisor = self.make_supervisor(web)
+        developer = MockDeveloper()
+        await supervisor.start()
+
+        result = await SessionRunner(
+            replace(self.config(), startup_mode="initial_prompt"),
+            supervisor,
+            developer,
+            initial_prompt="Prompt local autorizado",
+        ).run()
+
+        self.assertEqual(result.state, SessionState.FINISHED)
+        self.assertEqual(developer.received_prompts, ["Prompt local autorizado"])
+        self.assertEqual(len(web.sent_messages), 1)
+        self.assertNotIn("Prompt antiguo del historial", developer.received_prompts)
+
+    async def test_initial_instruction_requests_one_fresh_supervisor_message(self):
+        web = self.make_web(
+            messages=("BEGIN_CODEX_PROMPT\nTarea nueva\nEND_CODEX_PROMPT", "PROJECT_FINISHED"),
+            mode="primed",
+        )
+        supervisor = self.make_supervisor(web)
+        developer = MockDeveloper()
+        await supervisor.start()
+
+        result = await SessionRunner(
+            replace(self.config(), startup_mode="initial_instruction"), supervisor, developer
+        ).run()
+
+        self.assertEqual(result.state, SessionState.FINISHED)
+        self.assertEqual(developer.received_prompts, ["Tarea nueva"])
+        self.assertEqual(web.sent_messages.count(INITIAL_SUPERVISOR_INSTRUCTION), 1)
+        self.assertEqual(len(web.sent_messages), 2)
+        self.assertNotIn("Prompt antiguo del historial", developer.received_prompts)
 
     async def test_send_updates_the_page_without_focusing_a_form_control(self):
         web = self.make_web()

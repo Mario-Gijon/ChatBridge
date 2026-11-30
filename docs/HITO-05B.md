@@ -4,7 +4,11 @@
 
 El adaptador web ya no pide a Playwright que enfoque el campo o ejecute un click de entrada. Escribe el contenido y activa el botón dentro del DOM de la página. La demo extendida permite observar durante aproximadamente un minuto si los cambios manuales de workspace coinciden con operaciones del adaptador.
 
-La comunicación local y la prueba headless funcionan sin Codex ni servicios externos. La confirmación definitiva del escritorio queda pendiente de la prueba manual visible: el usuario debe comprobar que puede permanecer en el workspace 2 durante la ejecución mientras el navegador y el terminal continúan activos.
+La comunicación local y la prueba headless funcionan sin Codex ni servicios externos. El usuario confirmó después la prueba visible prolongada en su escritorio; los detalles están en «Validación manual del usuario».
+
+## Validación manual del usuario
+
+Después de publicar este hito, el usuario confirmó que la demo visible completó diez intercambios en 54 segundos y recibió `PROJECT_FINISHED`. Cambió manualmente entre los workspaces 2 y 5; ChatBridge siguió funcionando en segundo plano sin devolverlo involuntariamente al workspace 5. El navegador permaneció visible y el terminal mostró el progreso durante la ejecución.
 
 ## Investigación y causa
 
@@ -52,7 +56,7 @@ El navegador se prueba únicamente con el supervisor local controlado. Las prueb
 
 No se enviaron órdenes al compositor ni se editaron archivos de configuración. Entre dos consultas de solo lectura, las ventanas Brave observadas inicialmente dejaron de aparecer en `hyprctl clients`; no se pudo determinar la causa de ese cambio, por lo que no se afirma que la disposición de ventanas permaneciera intacta. Las comprobaciones automatizadas fueron headless y no usaron foco, teclado ni ratón globales.
 
-Pendiente: confirmación manual del usuario de que puede permanecer en workspace 2 durante toda la demo visible. Hasta recibirla no se considera definitivamente validado el comportamiento en Hyprland.
+La observación automatizada headless no valida por sí sola el comportamiento del escritorio; la prueba visible confirmada arriba aporta esa comprobación manual para este equipo y esta versión de Hyprland.
 
 ## Referencias
 

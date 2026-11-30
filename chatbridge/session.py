@@ -30,6 +30,14 @@ class Developer(Protocol):
         """Procesa un prompt completo y devuelve una respuesta completa."""
 
 
+INITIAL_SUPERVISOR_INSTRUCTION = (
+    "Continúa el desarrollo según la planificación y el estado existentes de este proyecto. "
+    "Elige el siguiente paso acotado y seguro, y devuelve una sola tarea para Codex con el formato "
+    "BEGIN_CODEX_PROMPT, contenido y END_CODEX_PROMPT. Si el trabajo ya terminó, responde "
+    "PROJECT_FINISHED. Si hace falta intervención humana, responde REQUIRES_HUMAN."
+)
+
+
 @dataclass(frozen=True, slots=True)
 class SessionResult:
     state: SessionState
@@ -58,6 +66,7 @@ class SessionRunner:
         shutdown_prompt_path: Path | None = None,
         shutdown_report_directory: Path | None = None,
         progress_callback=None,
+        initial_prompt: str | None = None,
     ) -> None:
         self.config = config
         self.supervisor = supervisor
@@ -67,12 +76,14 @@ class SessionRunner:
         )
         self.shutdown_report_directory = shutdown_report_directory
         self.progress_callback = progress_callback
+        self.initial_prompt = initial_prompt
         self.state = SessionState.WAITING_FOR_SUPERVISOR
         self.completed_exchanges = 0
         self._pause_requested = False
         self._safe_finish_requested = False
         self._control_changed = asyncio.Event()
         self._pending_message_text: str | None = None
+        self._startup_applied = False
         self._supervisor_reply_pending = False
         self._running = False
         self._shutdown_attempted = False
@@ -122,6 +133,12 @@ class SessionRunner:
                     return await self._finish_safely()
                 if self._pause_requested:
                     return self._paused("Pausa solicitada tras completar el intercambio actual")
+
+                if not self._startup_applied:
+                    result = await self._apply_startup_mode()
+                    if result is not None:
+                        return result
+                    continue
 
                 incoming = self._pending_message_text
                 self._pending_message_text = None
@@ -200,6 +217,34 @@ class SessionRunner:
                     return self._paused("Pausa solicitada tras completar el intercambio actual")
         finally:
             self._running = False
+
+    async def _apply_startup_mode(self) -> SessionResult | None:
+        """Aplica una única política explícita antes de leer mensajes del supervisor."""
+        self._startup_applied = True
+        if self.config.startup_mode == "wait":
+            self._notify("Inicio: esperar un mensaje nuevo; el historial existente se omite")
+            return None
+        if self.config.startup_mode == "initial_prompt":
+            if not isinstance(self.initial_prompt, str) or not self.initial_prompt.strip():
+                return self._finish(SessionState.ERROR, "El prompt inicial seleccionado está vacío o no se pudo leer")
+            self._pending_message_text = (
+                f"BEGIN_CODEX_PROMPT\n{self.initial_prompt}\nEND_CODEX_PROMPT"
+            )
+            self._notify("Inicio: se procesará una vez el prompt local seleccionado")
+            return None
+        if self.config.startup_mode == "initial_instruction":
+            self.state = SessionState.WAITING_FOR_SUPERVISOR
+            self._notify("Inicio: enviando una sola instrucción inicial al supervisor")
+            try:
+                await self.supervisor.send(INITIAL_SUPERVISOR_INSTRUCTION)
+            except Exception as error:
+                return self._finish(
+                    SessionState.ERROR,
+                    f"No se pudo confirmar la instrucción inicial al supervisor ({type(error).__name__})",
+                )
+            self._supervisor_reply_pending = True
+            return None
+        return self._finish(SessionState.ERROR, "El modo de inicio configurado no es válido")
 
     async def _receive_or_control(self) -> str | None:
         self.state = SessionState.WAITING_FOR_SUPERVISOR

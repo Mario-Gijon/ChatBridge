@@ -32,11 +32,11 @@ Implementar Codex CLI con subprocess asíncrono de Python, entrada multilínea p
 
 ## Hito 05B — Corrección del foco involuntario
 
-**Implementado y validado localmente; confirmación manual pendiente.** El entorno informa `misc:focus_on_activate=true` y la ventana dedicada de Brave usa Wayland nativo. `BrowserSupervisor` ya no enfoca el compositor ni el botón mediante acciones Playwright de entrada; actualiza el campo y activa el botón desde el DOM. `--demo-web-long` ofrece diez intercambios simulados y registra, en memoria y solo lectura, eventos de workspace/foco de Hyprland. No se modifica la configuración global ni se instala una regla que afecte a otras ventanas de Brave. El usuario debe confirmar que puede permanecer en otro workspace durante la prueba visible. Véase [docs/HITO-05B.md](docs/HITO-05B.md).
+**Completado y validado manualmente por el usuario.** La demo visible terminó diez intercambios en 54 segundos y recibió `PROJECT_FINISHED`. El usuario cambió manualmente entre los workspaces 2 y 5; ChatBridge siguió trabajando sin devolverlo involuntariamente al workspace 5, con navegador y terminal visibles. Se conserva el envío DOM y no se cambió la configuración global. Véase [docs/HITO-05B.md](docs/HITO-05B.md).
 
 ## Hito 06 — Proyectos y conversaciones autorizados
 
-Permitir seleccionar proyectos nuevos o existentes, conversaciones nuevas o existentes y uno o más repositorios locales previamente autorizados.
+**Completado con validación local.** `python -m chatbridge --setup` crea o reutiliza configuración privada fuera de Git para proyectos vacíos/existentes, varios repositorios, preferencias de navegador, un ID explícito de Codex, referencias por ruta y límites. Añade modos de inicio de espera, prompt local seleccionado e instrucción única al supervisor. El navegador requiere una señal de historial cargado antes de omitir mensajes antiguos. Se validó que la configuración no escribe en el proyecto ni altera sus archivos previos; la lista de repositorios no sustituye al sandbox. La suite completa terminó con 114 pruebas correctas y no consumió cuota. Véase [docs/HITO-06.md](docs/HITO-06.md).
 
 ## Hito 07 — Recuperación y cierre seguro
 

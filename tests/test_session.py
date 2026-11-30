@@ -7,7 +7,7 @@ from chatbridge.config import ChatBridgeConfig
 from chatbridge.codex import CodexQuotaError
 from chatbridge.demo import demo_messages
 from chatbridge.mock import MockDeveloper, MockSupervisor
-from chatbridge.session import SessionRunner, SessionState
+from chatbridge.session import INITIAL_SUPERVISOR_INSTRUCTION, SessionRunner, SessionState
 
 
 def prompt_message(prompt: str) -> str:
@@ -379,6 +379,113 @@ class SessionControlTests(unittest.IsolatedAsyncioTestCase):
         runner.resume()
         finished = await runner.run()
         self.assertEqual(finished.state, SessionState.FINISHED)
+
+
+class SessionStartupTests(unittest.IsolatedAsyncioTestCase):
+    def make_config(self, startup_mode: str) -> ChatBridgeConfig:
+        root = Path.cwd()
+        return ChatBridgeConfig(
+            root, (root,), "mock", "Instant", None, None, 5, 0,
+            startup_mode=startup_mode,
+        )
+
+    async def test_selected_initial_prompt_is_processed_once(self):
+        supervisor = MockSupervisor(["PROJECT_FINISHED"])
+        developer = MockDeveloper()
+
+        result = await SessionRunner(
+            self.make_config("initial_prompt"),
+            supervisor,
+            developer,
+            initial_prompt="Tarea elegida por el usuario",
+        ).run()
+
+        self.assertEqual(result.state, SessionState.FINISHED)
+        self.assertEqual(developer.received_prompts, ["Tarea elegida por el usuario"])
+        self.assertEqual(len(supervisor.sent_messages), 1)
+
+    async def test_initial_instruction_is_sent_once_before_waiting_for_new_message(self):
+        supervisor = MockSupervisor([prompt_message("nueva tarea"), "PROJECT_FINISHED"])
+        developer = MockDeveloper()
+
+        result = await SessionRunner(
+            self.make_config("initial_instruction"), supervisor, developer
+        ).run()
+
+        self.assertEqual(result.state, SessionState.FINISHED)
+        self.assertEqual(developer.received_prompts, ["nueva tarea"])
+        self.assertEqual(supervisor.sent_messages[0], INITIAL_SUPERVISOR_INSTRUCTION)
+        self.assertEqual(supervisor.sent_messages.count(INITIAL_SUPERVISOR_INSTRUCTION), 1)
+        self.assertEqual(len(supervisor.sent_messages), 2)
+
+    async def test_selected_prompt_is_not_replayed_after_pause_and_resume(self):
+        supervisor = MockSupervisor(["PROJECT_FINISHED"])
+
+        class SlowDeveloper(MockDeveloper):
+            def __init__(self):
+                super().__init__()
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def respond(self, prompt):
+                self.received_prompts.append(prompt)
+                self.started.set()
+                await self.release.wait()
+                return "respuesta única"
+
+        developer = SlowDeveloper()
+        runner = SessionRunner(
+            self.make_config("initial_prompt"),
+            supervisor,
+            developer,
+            initial_prompt="Tarea una sola vez",
+        )
+        task = asyncio.create_task(runner.run())
+        await developer.started.wait()
+        runner.request_pause()
+        developer.release.set()
+        paused = await task
+        self.assertEqual(paused.state, SessionState.PAUSED)
+        self.assertEqual(developer.received_prompts, ["Tarea una sola vez"])
+        runner.resume()
+
+        result = await runner.run()
+
+        self.assertEqual(result.state, SessionState.FINISHED)
+        self.assertEqual(developer.received_prompts, ["Tarea una sola vez"])
+        self.assertEqual(supervisor.sent_messages, ["respuesta única"])
+
+    async def test_safe_finish_after_selected_prompt_preserves_the_configured_cycle(self):
+        from dataclasses import replace
+
+        supervisor = MockSupervisor(["PROJECT_FINISHED"])
+        shutdown_prompt = Path("prompts/safe_shutdown.md").read_text(encoding="utf-8").strip()
+
+        class ClosingDeveloper(MockDeveloper):
+            async def respond(self, prompt):
+                self.received_prompts.append(prompt)
+                if prompt == shutdown_prompt:
+                    return "informe final simulado"
+                return "respuesta de implementación"
+
+        developer = ClosingDeveloper()
+        config = replace(
+            self.make_config("initial_prompt"),
+            max_exchanges=1,
+            codex_conversation_id="declared-existing-thread",
+        )
+
+        result = await SessionRunner(
+            config,
+            supervisor,
+            developer,
+            initial_prompt="Tarea inicial seleccionada",
+        ).run()
+
+        self.assertEqual(result.state, SessionState.FINISHED)
+        self.assertTrue(result.shutdown_complete)
+        self.assertEqual(developer.received_prompts, ["Tarea inicial seleccionada", shutdown_prompt])
+        self.assertEqual(supervisor.sent_messages, ["respuesta de implementación", "informe final simulado"])
 
 
 if __name__ == "__main__":

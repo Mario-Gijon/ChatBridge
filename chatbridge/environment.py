@@ -17,6 +17,8 @@ import tomllib
 from pathlib import Path
 from typing import Sequence
 
+from .terminal import sanitize_terminal_text
+
 
 def first_line(command: Sequence[str], *, timeout: float = 3.0) -> str:
     """Devuelve la primera línea de salida, o ``no disponible``."""
@@ -153,7 +155,7 @@ def detect_environment() -> dict[str, str]:
 
 def main() -> None:
     for name, value in detect_environment().items():
-        print(f"{name}: {value}")
+        print(f"{sanitize_terminal_text(name)}: {sanitize_terminal_text(value)}")
 
 
 if __name__ == "__main__":

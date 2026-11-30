@@ -7,6 +7,7 @@ import re
 import time
 
 from .codex import CodexProgressEvent
+from .terminal import sanitize_terminal_text
 
 
 _SECRET_VALUE = re.compile(
@@ -36,6 +37,7 @@ class TerminalProgress:
     def final_response(self, response: str) -> None:
         safe_response = _PRIVATE_KEY.sub("[clave privada ocultada]", response)
         safe_response = _SECRET_VALUE.sub("[credencial ocultada]", safe_response)
+        safe_response = sanitize_terminal_text(safe_response, allow_newlines=True)
         source = "Respuesta final simulada:" if self.simulated else "Respuesta final completa de Codex:"
         print(self._prefix() + source, flush=True)
         print("┌─ respuesta ─────────────────────────────────────────────", flush=True)
@@ -43,7 +45,7 @@ class TerminalProgress:
         print("└─ fin de respuesta ──────────────────────────────────────", flush=True)
 
     def _write(self, message: str) -> None:
-        print(self._prefix() + message, flush=True)
+        print(self._prefix() + sanitize_terminal_text(message), flush=True)
 
     def _prefix(self) -> str:
         elapsed = timedelta(seconds=int(time.monotonic() - self.started))

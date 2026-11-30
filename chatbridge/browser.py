@@ -51,6 +51,7 @@ class BrowserPageSelectors:
     message_id_attribute: str = "data-message-id"
     completion_attribute: str = "data-complete"
     completion_value: str = "true"
+    history_ready: str = ""
     human_intervention: str | None = None
     error_indicator: str | None = None
 
@@ -62,6 +63,7 @@ class BrowserPageSelectors:
             self.message_id_attribute,
             self.completion_attribute,
             self.completion_value,
+            self.history_ready,
         )
         if any(not isinstance(value, str) or not value.strip() for value in required):
             raise ValueError("Los selectores, el atributo de ID y la señal de finalización son obligatorios")
@@ -255,6 +257,15 @@ class BrowserSupervisor(Supervisor):
                 )
             self._check_connected()
             if await self._pending_interruption() is None:
+                try:
+                    await self._page.locator(self.selectors.history_ready).first.wait_for(
+                        state="visible",
+                        timeout=self.timeout_seconds * 1000,
+                    )
+                except Exception as error:
+                    raise BrowserTimeoutError(
+                        "La interfaz no confirmó que el historial inicial terminó de cargar"
+                    ) from error
                 await self._page.locator(self.selectors.composer).first.wait_for(state="visible")
             await self._snapshot_initial_history()
         except BrowserSupervisorError:

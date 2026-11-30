@@ -3,7 +3,7 @@ import unittest
 from contextlib import redirect_stdout
 
 from chatbridge.codex import CodexProgressEvent
-from chatbridge.progress import TerminalProgress
+from chatbridge.progress import TerminalProgress, sanitize_terminal_text
 
 
 class TerminalProgressTests(unittest.TestCase):
@@ -32,6 +32,23 @@ class TerminalProgressTests(unittest.TestCase):
         with redirect_stdout(output):
             TerminalProgress(simulated=True).simulated_stage("fase simulada 1/3")
         self.assertIn("[SIMULADO] fase simulada 1/3", output.getvalue())
+
+    def test_terminal_control_sequences_from_commands_paths_and_responses_are_removed(self):
+        malicious = "ruta\x1b[2J\x1b]52;c;clipboard-secret\x07 resto\x9b31mrojo\x9b0m"
+        sanitized = sanitize_terminal_text(malicious)
+        self.assertNotIn("\x1b", sanitized)
+        self.assertNotIn("\x9b", sanitized)
+        self.assertNotIn("clipboard-secret", sanitized)
+        self.assertIn("ruta", sanitized)
+        self.assertIn("resto", sanitized)
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            TerminalProgress().final_response("Respuesta\x1b[2J\nsegunda línea\x1b]0;title\x07")
+        rendered = output.getvalue()
+        self.assertNotIn("\x1b", rendered)
+        self.assertIn("Respuesta", rendered)
+        self.assertIn("segunda línea", rendered)
 
 
 if __name__ == "__main__":

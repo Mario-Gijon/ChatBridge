@@ -3,10 +3,14 @@
 [project]
 working_directory = "."
 authorized_repositories = ["."]
+reference_documents = []
+reference_images = []
 
 [supervisor]
 adapter = "mock"
 model = "Instant"
+# Declarativo: el adaptador web no cambia automáticamente de conversación.
+conversation_mode = "existing"
 
 [supervisor.browser]
 # Solo se usan cuando adapter = "browser". La demostración web crea una página local temporal.
@@ -27,6 +31,8 @@ assistant_messages = "article[data-role='assistant']"
 message_id_attribute = "data-message-id"
 completion_attribute = "data-complete"
 completion_value = "true"
+# Debe hacerse visible solo después de cargar todo el historial inicial.
+history_ready = "#history-ready"
 human_intervention = "#human"
 error_indicator = "#error"
 
@@ -43,3 +49,6 @@ preferred_workspace = 5
 [session]
 # 0 deshabilita el límite; el demo termina por PROJECT_FINISHED.
 max_exchanges = 0
+# wait omite el historial inicial; las otras opciones requieren decisión explícita.
+startup_mode = "wait"
+initial_prompt_file = ""
