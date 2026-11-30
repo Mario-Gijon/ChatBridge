@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import importlib.util
+import importlib.metadata
 import os
 import platform
+import stat
 import shutil
 import subprocess
 import sys
@@ -18,6 +20,8 @@ from pathlib import Path
 from typing import Sequence
 
 from .terminal import sanitize_terminal_text
+from .config import setup_config_path
+from .persistence import state_directory
 
 
 def first_line(command: Sequence[str], *, timeout: float = 3.0) -> str:
@@ -108,7 +112,52 @@ def hyprland_workspace_query() -> str:
     return "workspace 5 detectado" if 5 in ids else "workspace 5 no detectado"
 
 
-def detect_environment() -> dict[str, str]:
+def browser_binary() -> str | None:
+    """Localiza un navegador disponible sin iniciarlo ni abrir perfiles."""
+    for name in ("brave", "brave-browser", "chromium", "chromium-browser"):
+        candidate = shutil.which(name)
+        if candidate:
+            return candidate
+    return None
+
+
+def private_config_status(path: Path | None = None) -> str:
+    """Comprueba ubicación, tipo y permisos sin leer la configuración."""
+    target = path or setup_config_path()
+    try:
+        if target.is_symlink():
+            return "enlace simbólico; no verificada"
+        info = target.stat()
+    except FileNotFoundError:
+        return "no existe todavía"
+    except OSError:
+        return "no accesible"
+    if not stat.S_ISREG(info.st_mode):
+        return "no es un archivo regular"
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        return "presente, permisos o propietario por revisar"
+    return "presente, propietario actual y permisos 0600"
+
+
+def recovery_status(directory: Path | None = None) -> str:
+    """Comprueba disponibilidad de metadatos de recuperación sin leer su contenido."""
+    target = directory or state_directory()
+    try:
+        if target.is_symlink():
+            return "ruta no segura"
+        if not target.exists():
+            return "disponible; todavía no hay estado guardado"
+        if not target.is_dir():
+            return "ruta no disponible"
+        if stat.S_IMODE(target.stat().st_mode) & 0o077:
+            return "permisos privados por revisar"
+        count = sum(1 for path in target.glob("*.json") if path.is_file() and not path.is_symlink())
+    except OSError:
+        return "no accesible"
+    return f"disponible; {count} sesión(es) local(es)"
+
+
+def detect_environment(*, config_path: Path | None = None) -> dict[str, str]:
     """Recoge un resumen local apto para imprimir y adjuntar a documentación."""
     try:
         release = platform.freedesktop_os_release()
@@ -119,7 +168,7 @@ def detect_environment() -> dict[str, str]:
     wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" and bool(
         os.environ.get("WAYLAND_DISPLAY")
     )
-    brave = shutil.which("brave") or shutil.which("brave-browser")
+    browser = browser_binary()
     codex = shutil.which("codex")
     git = shutil.which("git")
     gh = shutil.which("gh")
@@ -134,7 +183,8 @@ def detect_environment() -> dict[str, str]:
         "wayland": "sí" if wayland else "no detectado",
         "hyprland": first_line(["Hyprland", "--version"]),
         "hyprland_workspaces": hyprland_workspace_query(),
-        "brave": first_line([brave, "--version"]) if brave else "no instalado",
+        "playwright": _playwright_version(),
+        "browser": first_line([browser, "--version"]) if browser else "Brave/Chromium no instalado",
         "python": platform.python_version(),
         "python_venv": "disponible" if importlib.util.find_spec("venv") else "no disponible",
         "python_pip": first_line([sys.executable, "-m", "pip", "--version"]),
@@ -142,19 +192,31 @@ def detect_environment() -> dict[str, str]:
         "uv": "shim de mise detectado; versión no verificada" if uv else "no instalado",
         "codex_cli": first_line([codex, "--version"]) if codex else "no instalado",
         "codex_auth": auth_summary([codex, "login", "status"]) if codex else "no verificable",
-        "codex_model": codex_model,
-        "codex_reasoning": codex_effort,
+        "codex_model": f"{codex_model} (preferencia declarativa)",
+        "codex_reasoning": f"{codex_effort} (preferencia declarativa)",
+        "supervisor_model": "el valor configurado es declarativo; no se verifica ni cambia aquí",
         "codex_jsonl": "sí" if codex and supports_option(codex_exec, "--json") else "no detectado",
         "codex_final_output_file": "sí" if codex and supports_option(codex_exec, "--output-last-message") else "no detectado",
         "codex_resume": "sí" if codex and supports_option(codex_resume, "--json") and supports_option(codex_resume, "--output-last-message") else "no detectado",
         "git": first_line([git, "--version"]) if git else "no instalado",
         "github_cli": first_line([gh, "--version"]) if gh else "no instalado",
         "github_auth": auth_summary([gh, "auth", "status"]) if gh else "no verificable",
+        "private_config": private_config_status(config_path),
+        "session_recovery": recovery_status(),
     }
 
 
-def main() -> None:
-    for name, value in detect_environment().items():
+def _playwright_version() -> str:
+    if importlib.util.find_spec("playwright") is None:
+        return "no instalado en este Python"
+    try:
+        return f"disponible ({importlib.metadata.version('playwright')})"
+    except importlib.metadata.PackageNotFoundError:
+        return "módulo disponible; versión no detectada"
+
+
+def main(config_path: Path | None = None) -> None:
+    for name, value in detect_environment(config_path=config_path).items():
         print(f"{sanitize_terminal_text(name)}: {sanitize_terminal_text(value)}")
 
 

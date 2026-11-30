@@ -2,6 +2,34 @@
 
 Para probar el ciclo simulado desde cero, sigue el [inicio rápido](../README.md). Esta guía cubre la configuración, los modos de ejecución y el contrato del supervisor.
 
+## Instalar y abrir
+
+Desde la raíz del checkout, crea un entorno dedicado e instala el comando solo dentro de él:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+chatbridge --version
+```
+
+No se cambia PATH ni la configuración de shell. Para actualizar desde un checkout actualizado, ejecuta `python -m pip install -e . --upgrade` con `.venv` activo. Para desinstalar el comando ejecuta `python -m pip uninstall chatbridge`; después puedes desactivar y eliminar `.venv` manualmente.
+
+Ejecuta `chatbridge` o `python -m chatbridge` para abrir el menú:
+
+| Opción | Acción |
+| --- | --- |
+| 1 | Preparar un proyecto nuevo; si se configura un supervisor web, pedir confirmación antes de iniciar Codex. |
+| 2 | Preparar o reutilizar la configuración de un proyecto existente y, con un supervisor web, pedir confirmación antes de iniciar Codex. |
+| 3 | Elegir un ID local para recuperar una sesión interrumpida. |
+| 4 | Consultar sesiones anteriores. |
+| 5 | Configurar sin iniciar una sesión. |
+| 6 | Ejecutar el demo totalmente simulado, sin necesitar configuración ni cuota. |
+| 7 | Diagnosticar herramientas y estado local sin iniciar modelos. |
+| 0 | Salir. |
+
+Las opciones 1 y 2 no inician Codex hasta que se presenta y confirma el modelo y razonamiento efectivos. La configuración inicial usa el supervisor `mock`, que sirve para demos y no se combina con Codex real; configura un supervisor web con autorización expresa para una sesión real. Una configuración existente solo se reemplaza al crear un proyecto nuevo si se escribe expresamente `REEMPLAZAR`; se puede elegir otra ruta privada con `--config`.
+
 ## Requisitos para el supervisor web
 
 Instala Playwright en un entorno con Python 3.11 o posterior. Si `supervisor.browser.executable_path` está vacío, ChatBridge busca Brave o Chromium del sistema y luego usa el Chromium de Playwright si lo tienes instalado. Puedes seleccionar un ejecutable del sistema indicando su ruta en la configuración.
@@ -24,7 +52,7 @@ La plantilla muestra estas opciones:
 
 - `[project]`: directorio de trabajo, repositorios autorizados y, opcionalmente, referencias documentales/visuales por ruta. No se copian ni se analizan.
 - `[codex]`: modelo, razonamiento e ID opcional explícito de conversación que se desea reanudar. Los valores vacíos heredan los valores efectivos del CLI; sin ID explícito se inicia un hilo nuevo, nunca se selecciona la última conversación global.
-- `[supervisor]`: adaptador `mock` o `browser`, modelo previsto (Instant por defecto) y selección declarativa de conversación (`new`/`existing`). La interfaz web no cambia automáticamente ni el modelo ni la conversación.
+- `[supervisor]`: adaptador `mock` (solo demo) o `browser` (sesión real), modelo previsto (Instant por defecto) y selección declarativa de conversación (`new`/`existing`). La interfaz web no cambia automáticamente ni el modelo ni la conversación.
 - `[supervisor.browser]`: URL y origen autorizados, timeout, modo visible/headless, ejecutable, perfil dedicado opcional y autorización expresa del proveedor.
 - `[supervisor.browser.selectors]`: campo, botón, mensajes, atributo de ID estable, señal de finalización y selector visible que confirma que terminó de cargar el historial inicial. Los selectores de error e intervención humana son opcionales. Si falta la señal de historial, el adaptador se detiene por timeout en vez de arriesgarse a ejecutar un mensaje antiguo.
 - `[session]`: máximo de intercambios (`0` ilimitado), política de inicio y, para el modo de prompt local, la ruta del archivo autorizado.
@@ -46,6 +74,15 @@ Para mantener el terminal y el supervisor web en el workspace 5 de Hyprland, cam
 Sin `profile_directory`, cada ejecución comienza con un contexto nuevo que no conserva autenticación entre ejecuciones. El perfil persistente es opcional: usa una ruta dedicada, fuera de los repositorios autorizados, y nunca reutilices ni copies el perfil habitual de Brave/Chromium. Chromium puede guardar automáticamente datos del sitio, incluida una sesión autenticada; ChatBridge no lee ni exporta cookies, tokens o credenciales. Mantén esa carpeta privada y fuera de Git. No se automatiza el inicio de sesión.
 
 ## Comandos
+
+El menú utiliza las mismas funciones que los comandos directos. Para consultar las opciones avanzadas:
+
+```bash
+chatbridge --help
+chatbridge --diagnose
+```
+
+El diagnóstico consulta versiones, disponibilidad de Playwright y navegador, estado resumido de autenticación de Codex, preferencias declaradas, disponibilidad de Hyprland, permisos del archivo privado y presencia de metadatos de recuperación. No lee tokens ni conversaciones, no realiza consultas de modelo y no modifica la configuración. Las preferencias de modelo y razonamiento no equivalen a una ejecución verificada.
 
 ### Demo completamente simulada
 
@@ -83,6 +120,8 @@ python -m chatbridge --run
 
 Requiere terminal interactiva y confirmación exacta del modelo y razonamiento efectivos. Puede consumir cuota. Con un supervisor web externo, también exige que `provider_automation_authorized = true` y una confirmación adicional del host; usa esta opción únicamente si el proveedor autorizó expresamente la automatización. No se prueba un servicio externo en este hito.
 
+`--run` no acepta `adapter = "mock"`: los mensajes preparados para la demostración no se envían a Codex real.
+
 ### Pruebas reales opcionales de Codex
 
 ```bash
@@ -96,9 +135,11 @@ Ambos comandos requieren confirmación expresa de posible consumo de cuota. El s
 
 Durante `--run`, la terminal muestra el PID de ChatBridge, el tiempo transcurrido, el número de intercambio, el estado del ciclo y eventos observables del Codex CLI: comandos iniciados, códigos de salida, rutas modificadas y errores. Los comandos se filtran para ocultar cadenas que parecen credenciales, y las rutas externas se reducen. No muestra prompts, contenido parcial de mensajes, razonamiento, salidas de comandos ni eventos JSONL sin filtrar. Las secuencias ANSI/OSC y controles C0/C1 se eliminan de comandos, rutas, respuestas y otros textos dinámicos. Los filtros de credenciales son parciales, no una garantía de que no aparezcan secretos. La respuesta se recoge de `--output-last-message` tras finalizar el proceso y validar `turn.completed`; solo entonces se entrega al supervisor. No se guardan registros del progreso. La respuesta final queda visible en el scrollback de la terminal.
 
+Mientras ChatBridge se ejecuta en una terminal interactiva, sus teclas locales son `P` para pedir una pausa al terminar el intercambio actual, `R` para reanudar y `F` para solicitar el cierre seguro. Solo se leen desde el TTY de ese proceso; no hay atajos globales ni capturas de otras aplicaciones. El modo del terminal se restaura al terminar. `Ctrl+C` y `SIGTERM` también solicitan el cierre seguro. La terminal muestra el estado al recibir una tecla.
+
 En `--run`, `Ctrl+C` o `SIGTERM` pide una finalización segura: espera al Codex que ya trabaja, invoca una vez `prompts/safe_shutdown.md` y recoge el informe. Si ya se envió una respuesta al supervisor, consume su siguiente respuesta completa sin iniciar el prompt que contenga y luego intenta entregar el informe de cierre. No inicia otro prompt de implementación. El estado separa la generación del informe en Codex de su entrega al supervisor. Si Codex no puede generar el informe o falla la entrega, el cierre queda incompleto. Si solo falla la entrega, ChatBridge guarda una copia privada recuperable en `$XDG_STATE_HOME/chatbridge/pending-shutdown/` (o `~/.local/state/chatbridge/pending-shutdown/`) con permisos `0700` para el directorio y `0600` para el archivo. No reintenta automáticamente. Al alcanzar `max_exchanges` se usa el mismo cierre; con `0`, el ciclo sigue hasta `PROJECT_FINISHED` o una solicitud de cierre.
 
-Desde otra terminal, envía las señales al PID del proceso:
+Si prefieres controlar el proceso desde otra terminal, envía señales al PID que ChatBridge muestra al arrancar:
 
 ```bash
 kill -USR1 <pid>  # pausa después del intercambio actual

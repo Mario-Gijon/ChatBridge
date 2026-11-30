@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import selectors
 import sys
 import subprocess
 import time
@@ -18,12 +19,12 @@ from urllib.parse import urlsplit
 from .browser import BrowserPageSelectors, BrowserSupervisor
 from .config import BrowserSupervisorConfig, ChatBridgeConfig, ConfigurationError
 from .codex import CodexAuthMode, CodexDeveloper, CodexWorkspaceError, detect_codex_auth_mode, effective_cli_settings, validate_workspace
-from .demo import demo_messages
 from .local_web import DEFAULT_LOCAL_MESSAGES, LocalSupervisorWeb, long_demo_messages
-from .mock import ProgressiveMockDeveloper, MockSupervisor
+from .mock import ProgressiveMockDeveloper
 from .persistence import SessionPersistenceError, SessionStore, configuration_fingerprint
 from .progress import TerminalProgress, sanitize_terminal_text
 from .session import SessionResult, SessionRunner, SessionState
+from .terminal_controls import TerminalKeyControls
 
 
 LOCAL_PAGE_SELECTORS = BrowserPageSelectors(
@@ -174,25 +175,38 @@ async def _run_controlled(
     keep_visible_window: bool,
 ) -> SessionResult:
     print(f"PID ChatBridge: {os.getpid()}", flush=True)
+    print(f"Estado actual: {sanitize_terminal_text(runner.state.value)}", flush=True)
     loop = asyncio.get_running_loop()
     controls_changed = asyncio.Event()
     registered: list[signal.Signals] = []
 
     def request_pause() -> None:
+        if runner.state is SessionState.PAUSED:
+            print("La ejecución ya está pausada.")
+            print(f"Estado actual: {sanitize_terminal_text(runner.state.value)}")
+            controls_changed.set()
+            return
         runner.request_pause()
         print("Pausa solicitada; se terminará el intercambio actual.")
+        print(f"Estado actual: {sanitize_terminal_text(runner.state.value)}")
         controls_changed.set()
 
     def request_resume() -> None:
         if runner.state is SessionState.PAUSED:
             runner.resume()
             print("Ejecución reanudada.")
+        else:
+            print("La ejecución no está pausada.")
+        print(f"Estado actual: {sanitize_terminal_text(runner.state.value)}")
         controls_changed.set()
 
     def request_finish() -> None:
         runner.request_safe_finish()
         print("Finalización segura solicitada.")
+        print(f"Estado actual: {sanitize_terminal_text(runner.state.value)}")
         controls_changed.set()
+
+    terminal_controls = TerminalKeyControls(request_pause, request_resume, request_finish)
 
     signal_actions = (
         (getattr(signal, "SIGUSR1", None), request_pause),
@@ -209,17 +223,19 @@ async def _run_controlled(
         except (NotImplementedError, RuntimeError, ValueError):
             continue
 
+    terminal_controls.start()
     try:
         result = await runner.run()
         while result.state is SessionState.PAUSED:
             print(f"Ejecución pausada: {sanitize_terminal_text(result.reason)}")
+            print(f"Estado actual: {sanitize_terminal_text(runner.state.value)}")
             if runner.state is not SessionState.PAUSED or runner.safe_finish_requested:
                 result = await runner.run()
                 continue
             controls_changed.clear()
             if runner.state is not SessionState.PAUSED or runner.safe_finish_requested:
                 continue
-            print("Usa SIGUSR2 para reanudar o SIGTERM para finalizar de forma segura.")
+            print("Pulsa R para reanudar o F para finalizar de forma segura.")
             await controls_changed.wait()
             if runner.state is not SessionState.PAUSED or runner.safe_finish_requested:
                 result = await runner.run()
@@ -233,6 +249,8 @@ async def _run_controlled(
             if result.shutdown_report_path is not None:
                 print(f"Copia privada recuperable: {sanitize_terminal_text(result.shutdown_report_path)}")
 
+        # Restore canonical input before waiting for Enter to close a visible browser.
+        terminal_controls.close()
         if browser is not None and keep_visible_window and not browser.headless:
             if not sys.stdin.isatty():
                 print("No hay terminal interactiva para cerrar explícitamente la ventana; se mantiene abierta hasta finalizar el proceso.")
@@ -241,6 +259,7 @@ async def _run_controlled(
                 await asyncio.to_thread(input, "El ciclo terminó. Pulsa Enter cuando quieras cerrar la ventana del navegador: ")
         return result
     finally:
+        terminal_controls.close()
         for signal_number in registered:
             loop.remove_signal_handler(signal_number)
 
@@ -318,12 +337,11 @@ async def run_configured_session(
     effective_reasoning: str | None = None,
     resume_record: dict | None = None,
 ) -> int:
-    if config.supervisor_adapter == "browser":
-        supervisor = configured_browser(config)
-        browser = supervisor
-    else:
-        supervisor = MockSupervisor(demo_messages(), chunk_size=13)
-        browser = None
+    if config.supervisor_adapter != "browser":
+        print("El adaptador mock es solo para demostraciones; no se combina con Codex real.", file=sys.stderr)
+        return 2
+    supervisor = configured_browser(config)
+    browser = supervisor
     progress = TerminalProgress()
     store = SessionStore(protected_paths=config.authorized_repositories)
     session_id = resume_record.get("session_id") if resume_record else None
@@ -460,7 +478,7 @@ async def run_configured_session(
             )
             progress.session("Ejecución configurada de ChatBridge")
             progress.session(f"Sesión local: {session_id}")
-            progress.session("Controles: SIGUSR1 pausa, SIGUSR2 reanuda, SIGTERM solicita cierre seguro.")
+            progress.session("Controles: P pausa, R reanuda, F finalización segura; también SIGUSR1/SIGUSR2/SIGTERM.")
             result = await _run_controlled(runner, browser=browser, keep_visible_window=True)
             return 1 if result.state is SessionState.ERROR else 0
     except SessionPersistenceError as error:
@@ -483,6 +501,9 @@ def main_configured_session(
     confirmation_input=input,
 ) -> int:
     """Ejecuta Codex real solo tras confirmar modelo, cuota y permiso web."""
+    if config.supervisor_adapter != "browser":
+        print("El adaptador mock es solo para demostraciones; usa --demo y no se iniciará Codex.", file=sys.stderr)
+        return 2
     if not sys.stdin.isatty():
         print("La ejecución real requiere una terminal interactiva para confirmar el uso de cuota.", file=sys.stderr)
         return 2
@@ -672,14 +693,57 @@ def codex_thread_runtime_status(executable: str, thread_id: str, working_directo
     """
     if not thread_id or any(ord(character) < 0x20 for character in thread_id):
         return "unavailable"
-    messages = (
-        {
+    process: subprocess.Popen | None = None
+    selector: selectors.BaseSelector | None = None
+    try:
+        process = subprocess.Popen(
+            [executable, "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=working_directory,
+            bufsize=0,
+        )
+        assert process.stdin is not None and process.stdout is not None
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        buffered = bytearray()
+
+        def send(message: dict[str, object]) -> None:
+            process.stdin.write(json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n")
+            process.stdin.flush()
+
+        def receive(response_id: int) -> dict[str, object] | None:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                while b"\n" in buffered:
+                    raw, _, remainder = buffered.partition(b"\n")
+                    buffered[:] = remainder
+                    try:
+                        message = json.loads(raw)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(message, dict) and message.get("id") == response_id:
+                        return message
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    return None
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    return None
+                buffered.extend(chunk)
+            return None
+
+        send({
             "id": 0,
             "method": "initialize",
             "params": {"clientInfo": {"name": "chatbridge", "version": "0.1.0"}},
-        },
-        {"method": "initialized"},
-        {
+        })
+        initialized = receive(0)
+        if initialized is None or "error" in initialized:
+            return "unavailable"
+        send({"method": "initialized"})
+        send({
             "id": 1,
             "method": "thread/list",
             "params": {
@@ -688,31 +752,11 @@ def codex_thread_runtime_status(executable: str, thread_id: str, working_directo
                 "cwd": [str(working_directory)],
                 "useStateDbOnly": True,
             },
-        },
-    )
-    payload = "".join(json.dumps(message, separators=(",", ":")) + "\n" for message in messages)
-    try:
-        result = subprocess.run(
-            [executable, "app-server", "--listen", "stdio://"],
-            input=payload,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=working_directory,
-            timeout=8.0,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return "unavailable"
-    for line in result.stdout.splitlines():
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(message, dict) or message.get("id") != 1:
-            continue
-        result_value = message.get("result")
+        })
+        response = receive(1)
+        if response is None or "error" in response:
+            return "unavailable"
+        result_value = response.get("result")
         data = result_value.get("data") if isinstance(result_value, dict) else None
         if not isinstance(data, list):
             return "unavailable"
@@ -723,7 +767,29 @@ def codex_thread_runtime_status(executable: str, thread_id: str, working_directo
         if isinstance(status, dict) and status.get("type") in {"active", "idle", "notLoaded", "systemError"}:
             return status["type"]
         return "unknown"
-    return "unavailable"
+    except (OSError, subprocess.SubprocessError, TimeoutError, ValueError):
+        return "unavailable"
+    finally:
+        if selector is not None:
+            selector.close()
+        if process is not None:
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
 
 
 def main_resume_session(

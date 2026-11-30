@@ -11,16 +11,19 @@ from unittest.mock import patch
 
 from chatbridge.codex import CodexAuthMode
 from chatbridge.config import ChatBridgeConfig
-from chatbridge.browser import BrowserTimeoutError
+from chatbridge.browser import BrowserPageSelectors, BrowserTimeoutError
+from chatbridge.config import BrowserSupervisorConfig
 from chatbridge.integration import run_read_only_web_test
-from chatbridge.mock import MockSupervisor
+from chatbridge.mock import MockDeveloper, MockSupervisor
 from chatbridge.runtime import (
+    _run_controlled,
     codex_thread_runtime_status,
     main_configured_session,
     main_resume_session,
     run_configured_session,
 )
 from chatbridge.persistence import SessionStore, configuration_fingerprint
+from chatbridge.session import SessionRunner
 
 
 def config() -> ChatBridgeConfig:
@@ -29,6 +32,15 @@ def config() -> ChatBridgeConfig:
 
 
 class RuntimeAuthorizationTests(unittest.TestCase):
+    def test_controlled_run_reports_initial_and_final_states(self):
+        output = io.StringIO()
+        runner = SessionRunner(config(), MockSupervisor(["PROJECT_FINISHED"]), MockDeveloper())
+        with redirect_stdout(output):
+            result = asyncio.run(_run_controlled(runner, browser=None, keep_visible_window=False))
+        self.assertEqual(result.state.value, "finalizado")
+        self.assertIn("Estado actual: esperando al supervisor", output.getvalue())
+        self.assertIn("Estado final: finalizado", output.getvalue())
+
     def test_codex_status_probe_uses_official_read_only_thread_list_without_turns(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -37,11 +49,13 @@ class RuntimeAuthorizationTests(unittest.TestCase):
             fake.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, os, sys\n"
-                "requests = [json.loads(line) for line in sys.stdin if line.strip()]\n"
+                "initialize = json.loads(sys.stdin.readline())\n"
+                "print(json.dumps({'id': 0, 'result': {}}), flush=True)\n"
+                "initialized = json.loads(sys.stdin.readline())\n"
+                "listing = json.loads(sys.stdin.readline())\n"
+                "requests = [initialize, initialized, listing]\n"
                 "with open(os.environ['STATUS_REQUEST_CAPTURE'], 'w') as stream: json.dump(requests, stream)\n"
-                "for request in requests:\n"
-                "  if request.get('id') == 0: print(json.dumps({'id': 0, 'result': {}}), flush=True)\n"
-                "  if request.get('id') == 1: print(json.dumps({'id': 1, 'result': {'data': [{'id': 'target-thread', 'status': {'type': 'active'}, 'preview': 'PRIVATE_THREAD_TEXT'}]}}), flush=True)\n",
+                "print(json.dumps({'id': 1, 'result': {'data': [{'id': 'target-thread', 'status': {'type': 'active'}, 'preview': 'PRIVATE_THREAD_TEXT'}]}}), flush=True)\n",
                 encoding="utf-8",
             )
             fake.chmod(0o700)
@@ -94,7 +108,26 @@ class RuntimeAuthorizationTests(unittest.TestCase):
         self.assertEqual(result, 2)
         which.assert_not_called()
 
+    def test_run_never_combines_the_mock_supervisor_with_real_codex(self):
+        with patch("chatbridge.runtime.sys.stdin", SimpleNamespace(isatty=lambda: True)):
+            with patch("chatbridge.runtime.shutil.which") as which:
+                result = main_configured_session(config())
+        self.assertEqual(result, 2)
+        which.assert_not_called()
+
     def test_run_requires_exact_model_confirmation_before_starting_session(self):
+        from dataclasses import replace
+
+        selectors = BrowserPageSelectors(
+            composer="#composer", send_button="#send", assistant_messages="article.assistant",
+            message_id_attribute="data-id", completion_attribute="data-complete",
+            completion_value="true", history_ready="#ready",
+        )
+        browser_config = BrowserSupervisorConfig(
+            "https://authorized.example/chat", "https://authorized.example", selectors,
+            provider_automation_authorized=True,
+        )
+        browser_project_config = replace(config(), supervisor_adapter="browser", browser=browser_config)
         preview = io.StringIO()
         with patch("chatbridge.runtime.sys.stdin", SimpleNamespace(isatty=lambda: True)):
             with patch("chatbridge.runtime.shutil.which", return_value="/usr/bin/codex"):
@@ -102,7 +135,7 @@ class RuntimeAuthorizationTests(unittest.TestCase):
                     with patch("chatbridge.runtime.detect_codex_auth_mode", return_value=CodexAuthMode.CHATGPT):
                         with patch("chatbridge.runtime.effective_cli_settings", return_value=("test-model", "high")):
                             with patch("chatbridge.runtime.asyncio.run") as run, redirect_stdout(preview):
-                                result = main_configured_session(config(), confirmation_input=lambda _prompt: "no")
+                                result = main_configured_session(browser_project_config, confirmation_input=lambda _prompt: "no")
 
         self.assertEqual(result, 1)
         run.assert_not_called()

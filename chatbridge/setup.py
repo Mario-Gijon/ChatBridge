@@ -242,6 +242,7 @@ def _collect_config(input_fn, defaults: dict[str, object]) -> ChatBridgeConfig:
         str(defaults.get("supervisor_conversation_mode", "existing")),
         ("new", "existing"),
     )
+
     model = _ask(input_fn, "Modelo previsto del supervisor (declarativo; por defecto Instant)", str(defaults.get("supervisor_model", "Instant")))
 
     codex_model = _ask_clearable(input_fn, "Modelo Codex (vacío hereda el CLI)", str(defaults.get("codex_model", ""))) or None
@@ -396,9 +397,28 @@ def _collect_config(input_fn, defaults: dict[str, object]) -> ChatBridgeConfig:
     )
 
 
+def _prepare_new_project_directory(input_fn, output) -> tuple[Path, bool]:
+    raw = _single_line(input_fn("Directorio vacío para el proyecto nuevo: "), "directorio nuevo")
+    if not raw:
+        raise ConfigurationError("Indica la ruta del directorio nuevo")
+    path = Path(raw).expanduser().resolve(strict=False)
+    created = False
+    if path.exists():
+        if not path.is_dir():
+            raise ConfigurationError("La ruta del proyecto nuevo no es un directorio")
+        if any(item.name != ".git" for item in path.iterdir()):
+            raise ConfigurationError("El directorio no está vacío; usa la opción de proyecto existente")
+    else:
+        path.mkdir(parents=True)
+        created = True
+    output(f"Directorio de proyecto preparado: {sanitize_terminal_text(path)}")
+    return path, created
+
+
 def main_setup(
     config_path: Path | None = None,
     *,
+    new_project: bool = False,
     input_fn=input,
     output=print,
 ) -> int:
@@ -407,8 +427,22 @@ def main_setup(
     if target.is_symlink() or _is_git_worktree_path(target.resolve(strict=False)):
         output("No se leyó ni modificó la ruta: la configuración debe estar fuera de Git y no ser un enlace simbólico.")
         return 2
+    if new_project and target.is_file():
+        output(f"Ya existe una configuración local en {sanitize_terminal_text(target)}.")
+        output("Para conservarla, sal y usa otra ruta privada con --config.")
+        try:
+            confirmation = _single_line(
+                input_fn("Escribe REEMPLAZAR para sustituirla por la configuración del proyecto nuevo: "),
+                "confirmación",
+            )
+        except (EOFError, KeyboardInterrupt):
+            output("Configuración cancelada; no se modificó el proyecto ni la configuración actual.")
+            return 1
+        if confirmation != "REEMPLAZAR":
+            output("Configuración cancelada; no se modificó el proyecto ni la configuración actual.")
+            return 1
     old: ChatBridgeConfig | None = None
-    if target.is_file():
+    if target.is_file() and not new_project:
         try:
             old = load_config(target)
         except ConfigurationError:
@@ -420,17 +454,40 @@ def main_setup(
                 output("No se modificaron los archivos del proyecto.")
                 return 0
 
+    created_project_path: Path | None = None
+    created_project_directory = False
     try:
-        defaults = _from_existing(old) if old is not None else {}
+        if new_project:
+            working, created_project_directory = _prepare_new_project_directory(input_fn, output)
+            created_project_path = working
+            defaults = {
+                "working_directory": working,
+                "authorized_repositories": (working,),
+                "supervisor_adapter": "mock",
+                "supervisor_model": "Instant",
+                "supervisor_conversation_mode": "new",
+            }
+        else:
+            defaults = _from_existing(old) if old is not None else {}
         config = _collect_config(input_fn, defaults)
         serialized = _serialize(config)
         tomllib.loads(serialized)
         _write_private_config(target, serialized, config)
     except (EOFError, KeyboardInterrupt):
         output("Configuración cancelada; no se inició Codex ni se modificó el proyecto.")
+        if created_project_directory and created_project_path is not None:
+            try:
+                created_project_path.rmdir()
+            except OSError:
+                pass
         return 1
     except (ConfigurationError, OSError, UnicodeError, ValueError) as error:
         output(f"No se guardó la configuración: {sanitize_terminal_text(error)}")
+        if created_project_directory and created_project_path is not None:
+            try:
+                created_project_path.rmdir()
+            except OSError:
+                pass
         return 2
     output(f"Configuración privada guardada: {sanitize_terminal_text(target)}")
     output("Valores declarativos: modelo/conversación del supervisor y workspace preferido.")

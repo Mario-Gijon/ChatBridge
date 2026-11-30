@@ -4,7 +4,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from chatbridge.environment import auth_summary, configured_codex_defaults, first_line
+from chatbridge.environment import (
+    auth_summary,
+    configured_codex_defaults,
+    first_line,
+    private_config_status,
+    recovery_status,
+)
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -44,6 +50,23 @@ class EnvironmentTests(unittest.TestCase):
             )
             with patch.dict(os.environ, {"CODEX_HOME": temp_dir}):
                 self.assertEqual(configured_codex_defaults(), ("gpt-example", "high"))
+
+    def test_private_configuration_check_reports_permissions_without_reading_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.toml"
+            self.assertEqual(private_config_status(path), "no existe todavía")
+            path.write_text('secret = "must-not-be-read-or-printed"', encoding="utf-8")
+            path.chmod(0o600)
+            self.assertEqual(private_config_status(path), "presente, propietario actual y permisos 0600")
+
+    def test_recovery_diagnostic_counts_metadata_without_reading_session_contents(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "sessions"
+            self.assertIn("todavía no hay estado", recovery_status(directory))
+            directory.mkdir(mode=0o700)
+            (directory / "000000000000000000000000.json").write_text("private conversation data", encoding="utf-8")
+            directory.chmod(0o700)
+            self.assertEqual(recovery_status(directory), "disponible; 1 sesión(es) local(es)")
 
 
 if __name__ == "__main__":

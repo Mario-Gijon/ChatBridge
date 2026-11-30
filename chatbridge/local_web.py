@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
@@ -33,6 +34,7 @@ class _LocalHTTPServer(ThreadingHTTPServer):
         self.messages = messages
         self.mode = mode
         self.sent_messages: list[str] = []
+        self.durable_messages: list[tuple[str, str]] = []
         super().__init__(address, handler)
 
 
@@ -43,6 +45,19 @@ class _LocalPageHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
+        if self.path == "/initial" and self.server.mode == "durable":
+            if not self.server.durable_messages:
+                self.server.durable_messages.append(("incoming-1", self.server.messages[0]))
+            body = json.dumps(
+                {"id": self.server.durable_messages[0][0], "text": self.server.durable_messages[0][1]},
+                ensure_ascii=True,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "https://example.invalid/unapproved")
@@ -60,6 +75,15 @@ class _LocalPageHandler(BaseHTTPRequestHandler):
             else "Mensaje anterior del historial"
         )
         history_ready_hidden = "hidden" if self.server.mode == "late-history" else ""
+        durable_transcript = "".join(
+            '<article data-role="assistant" data-message-id="'
+            + escape(message_id, quote=True)
+            + '" data-complete="true">'
+            + escape(text)
+            + "</article>"
+            for message_id, text in self.server.durable_messages
+        )
+        durable_has_messages = "true" if self.server.durable_messages else "false"
         page = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>ChatBridge local supervisor</title>
 <style>
@@ -71,6 +95,7 @@ textarea {{ width: 100%; min-height: 6rem; }}
 <h1>Supervisor local de ChatBridge</h1>
 <main id="transcript">
   <article data-role="assistant" data-message-id="history-1" data-complete="true">{history}</article>
+  {durable_transcript}
 </main>
 <div id="history-ready" {history_ready_hidden}>Historial cargado</div>
 <div id="progress" hidden>Respuesta en curso</div>
@@ -81,6 +106,7 @@ textarea {{ width: 100%; min-height: 6rem; }}
 <script>
   const mode = {mode};
   const incoming = {messages};
+  const durableHasMessages = {durable_has_messages};
   let responseNumber = 0;
   if (mode === 'late-history') {{
     setTimeout(() => {{
@@ -119,6 +145,13 @@ textarea {{ width: 100%; min-height: 6rem; }}
   if (mode === 'sequence' || mode === 'reorder' || mode === 'delayed-completion') {{
     setTimeout(() => appendAssistant(incoming[0], 'incoming-1'), 500);
   }}
+  if (mode === 'durable' && !durableHasMessages) {{
+    setTimeout(async () => {{
+      const response = await fetch('/initial');
+      const result = await response.json();
+      appendAssistant(result.text, result.id);
+    }}, 500);
+  }}
   document.querySelector('#send').addEventListener('click', async () => {{
     const composer = document.querySelector('#composer');
     const text = composer.value;
@@ -131,7 +164,10 @@ textarea {{ width: 100%; min-height: 6rem; }}
       const old = document.querySelector('[data-message-id="history-1"]');
       old.remove(); document.querySelector('#transcript').appendChild(old);
     }}
-    if (result.kind === 'text') appendAssistant(result.text, result.id);
+    if (result.kind === 'text') {{
+      if (mode === 'durable') setTimeout(() => appendAssistant(result.text, result.id), 1500);
+      else appendAssistant(result.text, result.id);
+    }}
     if (result.kind === 'two') {{
       appendAssistant(result.first, result.first_id);
       appendAssistant(result.second, result.second_id);
@@ -143,6 +179,7 @@ textarea {{ width: 100%; min-height: 6rem; }}
         encoded = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -160,6 +197,11 @@ textarea {{ width: 100%; min-height: 6rem; }}
             payload = {"kind": "error"}
         elif self.server.mode == "timeout":
             payload = {"kind": "none"}
+        elif self.server.mode == "durable":
+            index = min(count, len(self.server.messages) - 1)
+            message_id = f"incoming-{count + 1}"
+            payload = {"kind": "text", "id": message_id, "text": self.server.messages[index]}
+            self.server.durable_messages.append((message_id, self.server.messages[index]))
         elif self.server.mode == "incomplete":
             payload = {"kind": "text", "id": "incomplete", "text": "Respuesta todavía no confirmada"}
         elif self.server.mode == "ambiguous":

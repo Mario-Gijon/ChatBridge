@@ -6,9 +6,14 @@ import asyncio
 from dataclasses import replace
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -25,6 +30,7 @@ from chatbridge.browser import (
 from chatbridge.config import ChatBridgeConfig
 from chatbridge.local_web import LocalSupervisorWeb
 from chatbridge.mock import MockDeveloper
+from chatbridge.persistence import SessionStore
 from chatbridge.session import INITIAL_SUPERVISOR_INSTRUCTION, SessionRunner, SessionState
 
 
@@ -294,6 +300,8 @@ class BrowserLocalIntegrationTests(unittest.IsolatedAsyncioTestCase):
         web = self.make_web()
         supervisor = self.make_supervisor(web)
         await supervisor.start()
+        first_prompt = "".join([part async for part in supervisor.receive()])
+        self.assertIn("Primer prompt", first_prompt)
         initial_active_element = await supervisor._page.evaluate(
             "document.activeElement?.id || document.activeElement?.tagName"
         )
@@ -412,12 +420,207 @@ class BrowserLocalIntegrationTests(unittest.IsolatedAsyncioTestCase):
             context = first._context
             await first.close()
             self.assertTrue(context.is_closed())
-
             second = self.make_supervisor(web, profile_directory=profile)
             await second.start()
             self.assertEqual(len(second._context.pages), 1)
             self.assertNotEqual(id(second._context), id(context))
             await second.close()
+
+    async def test_local_supervisor_recovers_after_a_full_python_process_interruption(self):
+        prompt = "BEGIN_CODEX_PROMPT\nPrimera tarea local\nEND_CODEX_PROMPT"
+        web = self.make_web(messages=(prompt, "PROJECT_FINISHED"), mode="durable")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            project.mkdir()
+            state = root / "state" / "chatbridge" / "sessions"
+            profile = root / "dedicated-profile"
+            session_id = "a" * 24
+            child_code = textwrap.dedent(
+                """
+                import asyncio, sys
+                from pathlib import Path
+                from chatbridge.browser import BrowserPageSelectors, BrowserSupervisor
+                from chatbridge.config import ChatBridgeConfig
+                from chatbridge.persistence import SessionStore, configuration_fingerprint
+                from chatbridge.session import SessionRunner
+
+                state, project, url, profile, session_id, browser_executable, mode = sys.argv[1:]
+                project, profile = Path(project), Path(profile)
+                selectors = BrowserPageSelectors(
+                    composer='#composer', send_button='#send',
+                    assistant_messages='article[data-role="assistant"]',
+                    message_id_attribute='data-message-id',
+                    completion_attribute='data-complete', completion_value='true',
+                    history_ready='#history-ready',
+                )
+                config = ChatBridgeConfig(
+                    project, (project,), 'browser', 'Instant', 'local-sim', 'low', 5, 0,
+                )
+                store = SessionStore(Path(state), protected_paths=(project,))
+                browser = BrowserSupervisor(
+                    url, authorized_origin=url.rsplit('/', 1)[0], selectors=selectors,
+                    executable_path=browser_executable, headless=True,
+                    profile_directory=profile, timeout_seconds=10, poll_seconds=0.02,
+                )
+
+                class Developer:
+                    session_id = 'synthetic-local-thread'
+                    async def respond(self, _prompt):
+                        if mode == 'first':
+                            return 'respuesta local simulada'
+                        raise AssertionError('la recuperación no debe repetir Codex')
+
+                async def run_first():
+                    await browser.start()
+                    fingerprint = configuration_fingerprint(
+                        config, effective_model='local-sim', effective_reasoning='low',
+                    )
+                    store.create({
+                        'session_id': session_id,
+                        'configuration_fingerprint': fingerprint,
+                        'working_directory': str(project),
+                        'authorized_repositories': [str(project)],
+                        'supervisor_adapter': 'browser',
+                        'supervisor_model': 'Instant',
+                        'supervisor_conversation_mode': 'existing',
+                        'startup_mode': 'wait',
+                        'model': 'local-sim', 'reasoning': 'low',
+                        'codex_conversation_id': 'synthetic-local-thread',
+                        'supervisor_identity': {
+                            'adapter': 'BrowserSupervisor',
+                            'fingerprint': browser.recovery_identity,
+                        },
+                        'supervisor_recoverable': True,
+                        'browser_profile_persistent': True,
+                        'supervisor_history_hashes': await browser.recovery_history_hashes(),
+                    })
+                    with store.lease(session_id, 'synthetic-local-thread'):
+                        runner = SessionRunner(
+                            config, browser, Developer(), journal=store, session_id=session_id,
+                        )
+                        task = asyncio.create_task(runner.run())
+                        while True:
+                            record = store.load(session_id)
+                            operation = record.get('pending_operation') or {}
+                            if (
+                                record.get('completed_exchanges') == 1
+                                and record.get('phase') == 'waiting_supervisor'
+                                and operation.get('status') == 'awaiting_supervisor_reply'
+                            ):
+                                print('INTERRUPT_READY', flush=True)
+                                await asyncio.Event().wait()
+                            if task.done():
+                                raise AssertionError('la prueba terminó antes de la interrupción')
+                            await asyncio.sleep(0.01)
+
+                async def run_resume():
+                    record = store.load(session_id)
+                    pending = store.read_pending(session_id, 'response')
+                    if pending is None:
+                        raise AssertionError('falta la respuesta privada pendiente')
+                    await browser.start()
+                    import hashlib
+                    current_ids = await browser._message_signature(
+                        browser._page.locator(selectors.assistant_messages)
+                    )
+                    current_hashes = {hashlib.sha256(value.encode()).hexdigest() for value in current_ids}
+                    expected_hashes = set(record['supervisor_history_hashes'])
+                    if not expected_hashes.issubset(current_hashes):
+                        raise AssertionError(
+                            'límite de historial no presente tras reiniciar: '
+                            f'missing={sorted(value[:12] for value in expected_hashes - current_hashes)}; '
+                            f'current={sorted(value[:12] for value in current_hashes)}'
+                        )
+                    await browser.reconcile_recovery(
+                        identity=record['supervisor_identity']['fingerprint'],
+                        history_hashes=record['supervisor_history_hashes'],
+                        allow_new_messages=True,
+                    )
+                    with store.lease(session_id, 'synthetic-local-thread'):
+                        runner = SessionRunner(
+                            config, browser, Developer(), journal=store,
+                            resume_record=record, pending_artifact=pending,
+                        )
+                        result = await runner.run()
+                    print(f'RESULT={result.state.value}:{result.reason}', flush=True)
+
+                async def main():
+                    try:
+                        if mode == 'first':
+                            await run_first()
+                        else:
+                            await run_resume()
+                    finally:
+                        await browser.close()
+
+                asyncio.run(main())
+                """
+            )
+            environment = dict(os.environ)
+            environment["PYTHONPATH"] = str(Path.cwd())
+            environment["PYTHONUNBUFFERED"] = "1"
+            first = subprocess.Popen(
+                [
+                    sys.executable, "-c", child_code, str(state), str(project), web.url,
+                    str(profile), session_id, str(_BROWSER_EXECUTABLE), "first",
+                ],
+                cwd=Path.cwd(),
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            store = SessionStore(state, protected_paths=(project,))
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if first.poll() is not None:
+                    stdout, stderr = first.communicate(timeout=2)
+                    self.fail(f"El primer proceso terminó antes de la interrupción: {stdout} {stderr}")
+                if len(web.sent_messages) == 1 and len(web._server.durable_messages) == 2:
+                    try:
+                        record = store.load(session_id)
+                    except Exception:
+                        await asyncio.sleep(0.02)
+                        continue
+                    operation = record.get("pending_operation") or {}
+                    if (
+                        record.get("completed_exchanges") == 1
+                        and record.get("phase") == "waiting_supervisor"
+                        and operation.get("status") == "awaiting_supervisor_reply"
+                    ):
+                        break
+                await asyncio.sleep(0.02)
+            else:
+                try:
+                    os.killpg(first.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = first.communicate(timeout=5)
+                self.fail(f"No se alcanzó el punto de interrupción local: {stdout} {stderr}")
+
+            os.killpg(first.pid, signal.SIGKILL)
+            first.communicate(timeout=5)
+            pending = store.read_pending(session_id, "response")
+            self.assertEqual(pending, ("response", "respuesta local simulada"))
+
+            resumed = subprocess.run(
+                [
+                    sys.executable, "-c", child_code, str(state), str(project), web.url,
+                    str(profile), session_id, str(_BROWSER_EXECUTABLE), "resume",
+                ],
+                cwd=Path.cwd(),
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(resumed.returncode, 0, f"{resumed.stderr}\n{resumed.stdout}")
+            self.assertIn("RESULT=finalizado:PROJECT_FINISHED", resumed.stdout)
+            self.assertEqual(web.sent_messages, ("respuesta local simulada",))
+            self.assertEqual(store.load(session_id)["phase"], "finished")
 
 
 if __name__ == "__main__":

@@ -108,6 +108,46 @@ class SetupTests(unittest.TestCase):
             self.assertIsNone(config.codex_conversation_id)
             self.assertEqual(config.max_exchanges, 0)
 
+    def test_new_project_can_prepare_a_missing_empty_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "created-project"
+            config_path = root / "user-config" / "config.toml"
+            answers = [
+                str(project), "", "", "mock", "new", "Instant", "", "", "new",
+                "0", "5", "a", "", "",
+            ]
+            input_fn, remaining, _ = self.make_input(answers)
+
+            result = main_setup(config_path, new_project=True, input_fn=input_fn, output=lambda _text: None)
+
+            self.assertEqual(result, 0)
+            self.assertFalse(remaining)
+            self.assertTrue(project.is_dir())
+            self.assertEqual(list(project.iterdir()), [])
+            self.assertEqual(load_config(config_path).working_directory, project.resolve())
+
+    def test_new_project_will_not_overwrite_existing_private_config_without_confirmation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "new-project"
+            config_path = root / "user-config" / "config.toml"
+            config_path.parent.mkdir()
+            original = b"preserve this config"
+            config_path.write_bytes(original)
+            output: list[str] = []
+
+            result = main_setup(
+                config_path,
+                new_project=True,
+                input_fn=lambda _prompt: "no",
+                output=output.append,
+            )
+
+            self.assertEqual(result, 1)
+            self.assertEqual(config_path.read_bytes(), original)
+            self.assertFalse(project.exists())
+
     def test_initial_prompt_is_stored_as_a_path_not_copied_into_config(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
