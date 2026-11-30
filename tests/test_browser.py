@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
+import hashlib
 import importlib.util
 from pathlib import Path
 import shutil
@@ -61,6 +63,80 @@ class BrowserAuthorizationTests(unittest.TestCase):
                 selectors=selectors(),
                 profile_directory=Path.home() / ".config/chromium",
             )
+
+    def test_recovery_requires_a_dedicated_profile_and_conversation_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            dedicated = BrowserSupervisor(
+                "http://127.0.0.1:8000/chat/room-7",
+                authorized_origin="http://127.0.0.1:8000",
+                selectors=selectors(),
+                profile_directory=Path(temporary) / "profile",
+            )
+            self.assertTrue(dedicated.recovery_supported)
+            self.assertEqual(len(dedicated.recovery_identity), 64)
+            self.assertNotIn("room-7", dedicated.recovery_identity)
+
+        temporary_context = BrowserSupervisor(
+            "http://127.0.0.1:8000/chat/room-7",
+            authorized_origin="http://127.0.0.1:8000",
+            selectors=selectors(),
+        )
+        generic_chat = BrowserSupervisor(
+            "http://127.0.0.1:8000/",
+            authorized_origin="http://127.0.0.1:8000",
+            selectors=selectors(),
+            profile_directory=Path("/tmp/chatbridge-test-profile"),
+        )
+        self.assertFalse(temporary_context.recovery_supported)
+        self.assertFalse(generic_chat.recovery_supported)
+
+
+class BrowserRecoveryReconciliationTests(unittest.IsolatedAsyncioTestCase):
+    def make_stub(self, message_ids: tuple[str, ...]) -> BrowserSupervisor:
+        browser = BrowserSupervisor(
+            "http://127.0.0.1:8000/chat/room-7",
+            authorized_origin="http://127.0.0.1:8000",
+            selectors=selectors(),
+            profile_directory=Path("/tmp/chatbridge-recovery-test-profile"),
+        )
+        browser._page = object()
+        browser._context = object()
+        browser._closed = False
+        browser._message_signature = lambda _messages: asyncio.sleep(0, result=message_ids)
+        browser._check_connected = lambda: None
+        browser.start = lambda: asyncio.sleep(0)
+        browser._page = SimplePage()
+        return browser
+
+    async def test_history_reconciliation_uses_hashes_and_allows_only_declared_new_messages(self):
+        browser = self.make_stub(("old-a", "old-b", "new-c"))
+        old_hashes = sorted(hashlib.sha256(value.encode()).hexdigest() for value in ("old-a", "old-b"))
+        await browser.reconcile_recovery(
+            identity=browser.recovery_identity,
+            history_hashes=old_hashes,
+            allow_new_messages=True,
+        )
+        self.assertEqual(browser._seen_message_ids, {"old-a", "old-b"})
+
+        with self.assertRaises(BrowserAuthorizationError):
+            await browser.reconcile_recovery(
+                identity=browser.recovery_identity,
+                history_hashes=old_hashes,
+                allow_new_messages=False,
+            )
+
+    async def test_persisted_history_boundary_excludes_unconsumed_new_message(self):
+        browser = self.make_stub(("old-a", "new-c"))
+        browser._seen_message_ids = {"old-a"}
+
+        hashes = await browser.recovery_history_hashes()
+
+        self.assertEqual(hashes, [hashlib.sha256(b"old-a").hexdigest()])
+
+
+class SimplePage:
+    def locator(self, _selector):
+        return self
 
 
 _PLAYWRIGHT_AVAILABLE = importlib.util.find_spec("playwright") is not None

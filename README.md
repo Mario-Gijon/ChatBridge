@@ -46,9 +46,20 @@ Guarda la configuración privada en `$XDG_CONFIG_HOME/chatbridge/config.toml` o 
 
 La [guía de uso](docs/guia-de-uso.md) explica los tres modos de inicio, el archivo TOML, la ejecución con Codex real y los controles de pausa y cierre. La ejecución real pide confirmación y puede consumir cuota.
 
+Las sesiones de `--run` guardan puntos de recuperación privados fuera del proyecto. Para enumerarlas, consultar una o reanudar una sesión segura:
+
+```bash
+python -m chatbridge --sessions
+python -m chatbridge --status ID
+python -m chatbridge --resume ID
+```
+
+La recuperación verifica la misma configuración y la identidad/historial del supervisor antes de actuar. Para una ejecución Codex ambigua, intenta consultar solo el estado del hilo explícito a través del app-server local; si el sondeo no está disponible o el resultado no prueba que exista una respuesta completa, requiere revisión humana. Una operación Codex o un envío al supervisor con resultado incierto nunca se repite automáticamente. Tras un envío normal, conserva la respuesta hasta recibir el siguiente mensaje del supervisor y nunca la vuelve a enviar al reanudar. Los registros usan permisos `0700`/`0600`. El prompt o la respuesta completa solo se guardan en un archivo privado separado mientras están pendientes. La recuperación de navegador exige un perfil dedicado persistente y una URL específica de conversación; no reutiliza el perfil habitual.
+
 - [config.example.toml](config.example.toml) es la plantilla de configuración local.
 - [Hito 04](docs/HITO-04.md) recoge lo que se validó con la demo local.
 - [Hito 05](docs/HITO-05.md) describe el progreso en vivo, la ejecución mientras se cambia de workspace y los límites de validación de escritorio.
 - [Hito 05B](docs/HITO-05B.md) documenta la causa del cambio involuntario de workspace, la mitigación y su validación manual por el usuario.
 - [Hito 06](docs/HITO-06.md) documenta la preparación de proyectos, conversaciones e inicios explícitos.
+- [Hito 07](docs/HITO-07.md) documenta el estado local privado, la reconciliación y los límites de recuperación segura.
 - [Roadmap](ROADMAP.md) muestra qué partes del proyecto siguen pendientes.

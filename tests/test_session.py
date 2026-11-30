@@ -246,10 +246,10 @@ class SessionControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.state, SessionState.FINISHED)
         self.assertTrue(result.shutdown_complete)
         self.assertEqual(developer.received_prompts.count(prompt), 1)
-        self.assertEqual(supervisor.sent_messages, ["informe final"])
-        self.assertEqual(result.completed_exchanges, 0)
+        self.assertEqual(supervisor.sent_messages, ["respuesta no enviada", "informe final"])
+        self.assertEqual(result.completed_exchanges, 1)
 
-    async def test_safe_finish_reports_quota_exhaustion_without_retry(self):
+    async def test_safe_finish_before_any_codex_work_skips_quota(self):
         supervisor = MockSupervisor([])
 
         class QuotaDeveloper:
@@ -265,13 +265,13 @@ class SessionControlTests(unittest.IsolatedAsyncioTestCase):
         runner.request_safe_finish()
         result = await runner.run()
 
-        self.assertEqual(result.state, SessionState.ERROR)
-        self.assertFalse(result.shutdown_complete)
-        self.assertIn("cuota", result.reason)
-        self.assertEqual(len(developer.prompts), 1)
+        self.assertEqual(result.state, SessionState.FINISHED)
+        self.assertIsNone(result.shutdown_complete)
+        self.assertIn("sin trabajo de Codex", result.reason)
+        self.assertEqual(len(developer.prompts), 0)
         self.assertEqual(supervisor.sent_messages, [])
 
-    async def test_incomplete_shutdown_response_is_reported_and_not_sent(self):
+    async def test_safe_finish_before_any_codex_work_skips_empty_shutdown_call(self):
         supervisor = MockSupervisor([])
 
         class EmptyShutdownDeveloper:
@@ -281,9 +281,53 @@ class SessionControlTests(unittest.IsolatedAsyncioTestCase):
         runner = SessionRunner(self.make_config(), supervisor, EmptyShutdownDeveloper())
         runner.request_safe_finish()
         result = await runner.run()
+        self.assertEqual(result.state, SessionState.FINISHED)
+        self.assertIsNone(result.shutdown_complete)
+        self.assertIn("sin trabajo de Codex", result.reason)
+        self.assertEqual(supervisor.sent_messages, [])
+
+    async def test_safe_finish_after_codex_work_reports_quota_exhaustion_once(self):
+        supervisor = MockSupervisor([])
+
+        class QuotaDeveloper:
+            def __init__(self):
+                self.prompts = []
+
+            async def respond(self, prompt):
+                self.prompts.append(prompt)
+                raise CodexQuotaError("synthetic quota exhausted")
+
+        developer = QuotaDeveloper()
+        runner = SessionRunner(self.make_config(), supervisor, developer)
+        runner._codex_work_started = True
+        runner.request_safe_finish()
+        result = await runner.run()
+        self.assertEqual(result.state, SessionState.ERROR)
+        self.assertFalse(result.shutdown_complete)
+        self.assertIn("cuota", result.reason)
+        self.assertEqual(len(developer.prompts), 1)
+        self.assertEqual(supervisor.sent_messages, [])
+
+    async def test_incomplete_shutdown_report_after_work_is_not_sent(self):
+        supervisor = MockSupervisor([])
+
+        class EmptyShutdownDeveloper:
+            def __init__(self):
+                self.prompts = []
+
+            async def respond(self, prompt):
+                self.prompts.append(prompt)
+                return "   "
+
+        developer = EmptyShutdownDeveloper()
+        runner = SessionRunner(self.make_config(), supervisor, developer)
+        runner._codex_work_started = True
+        runner.request_safe_finish()
+        result = await runner.run()
         self.assertEqual(result.state, SessionState.ERROR)
         self.assertFalse(result.shutdown_complete)
         self.assertIn("informe final", result.reason)
+        self.assertEqual(len(developer.prompts), 1)
         self.assertEqual(supervisor.sent_messages, [])
 
     async def test_shutdown_report_delivery_failure_is_not_retried(self):
@@ -310,6 +354,7 @@ class SessionControlTests(unittest.IsolatedAsyncioTestCase):
             ClosingDeveloper(),
             shutdown_report_directory=recovery_directory,
         )
+        runner._codex_work_started = True
         runner.request_safe_finish()
         result = await runner.run()
         self.assertEqual(result.state, SessionState.ERROR)
@@ -338,6 +383,7 @@ class SessionControlTests(unittest.IsolatedAsyncioTestCase):
             ClosingDeveloper(),
             shutdown_report_directory=repository_state,
         )
+        runner._codex_work_started = True
         runner.request_safe_finish()
         result = await runner.run()
 

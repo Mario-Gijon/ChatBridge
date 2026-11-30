@@ -1,12 +1,17 @@
 import importlib.util
+import io
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from chatbridge.__main__ import main
+from chatbridge.persistence import SessionStore
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +23,32 @@ class DemoCliTests(unittest.TestCase):
             with patch("chatbridge.__main__.main_setup", return_value=0) as setup:
                 self.assertEqual(main(), 0)
         setup.assert_called_once_with(Path("/tmp/private/chatbridge.toml"))
+
+    def test_session_commands_list_and_show_only_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.dict(os.environ, {"XDG_STATE_HOME": temporary}):
+                store = SessionStore()
+                session_id = store.create({
+                    "working_directory": "/tmp/workspace",
+                    "authorized_repositories": ["/tmp/workspace"],
+                    "phase": "waiting_supervisor",
+                    "model": "gpt-test",
+                    "reasoning": "high",
+                    "completed_exchanges": 2,
+                })
+                store.write_pending(session_id, "prompt", "PRIVATE_PROMPT_CONTENT")
+                listing = io.StringIO()
+                with patch("sys.argv", ["chatbridge", "--sessions"]), redirect_stdout(listing):
+                    self.assertEqual(main(), 0)
+                self.assertIn(session_id, listing.getvalue())
+                self.assertNotIn("PRIVATE_PROMPT_CONTENT", listing.getvalue())
+
+                status = io.StringIO()
+                with patch("sys.argv", ["chatbridge", "--status", session_id]), redirect_stdout(status):
+                    self.assertEqual(main(), 0)
+                self.assertIn("Fase: waiting_supervisor", status.getvalue())
+                self.assertIn("Intercambios completos: 2", status.getvalue())
+                self.assertNotIn("PRIVATE_PROMPT_CONTENT", status.getvalue())
 
     def test_demo_runs_without_network_and_reports_completion(self):
         result = subprocess.run(

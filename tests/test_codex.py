@@ -472,6 +472,18 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
             await developer.respond("prompt")
         self.assertEqual(developer.session_id, "thread-123")
 
+    async def test_new_thread_id_is_persisted_at_thread_started_before_later_failure(self):
+        os.environ["CHATBRIDGE_FAKE_MODE"] = "invalid_after_thread"
+        persisted_ids = []
+        developer = CodexDeveloper(
+            self.config,
+            executable=str(self.fake),
+            session_id_callback=persisted_ids.append,
+        )
+        with self.assertRaises(CodexEventError):
+            await developer.respond("prompt")
+        self.assertEqual(persisted_ids, ["thread-123"])
+
     async def test_rejects_a_different_thread_id_on_explicit_resume(self):
         os.environ["CHATBRIDGE_FAKE_THREAD"] = "different-thread"
         developer = CodexDeveloper(self.config, session_id="requested-thread", executable=str(self.fake))

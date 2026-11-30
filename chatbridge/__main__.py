@@ -11,7 +11,13 @@ from .config import ConfigurationError, default_config_path, load_config
 from .codex import run_read_only_test
 from .demo import main as run_demo
 from .integration import main_read_only_web_test
-from .runtime import main_configured_session, run_local_web_demo
+from .runtime import (
+    main_configured_session,
+    main_list_sessions,
+    main_resume_session,
+    main_session_status,
+    run_local_web_demo,
+)
 from .setup import main_setup
 
 
@@ -42,6 +48,9 @@ def main() -> int:
         action="store_true",
         help="ejecuta la configuración con Codex real tras confirmación interactiva",
     )
+    modes.add_argument("--sessions", action="store_true", help="enumera las sesiones locales de ChatBridge")
+    modes.add_argument("--status", metavar="ID", help="muestra el estado privado de una sesión")
+    modes.add_argument("--resume", metavar="ID", help="recupera una sesión tras validar proyecto, configuración e historial")
     parser.add_argument("--config", type=Path, help="archivo TOML privado; por defecto la configuración de usuario o la heredada local")
     parser.add_argument(
         "--headless",
@@ -57,14 +66,21 @@ def main() -> int:
         arguments.test_codex,
         arguments.test_web_codex,
         arguments.run,
+        arguments.sessions,
+        arguments.status,
+        arguments.resume,
     )
     if not any(requested_mode):
-        parser.error("indica un comando: --setup, --demo, --demo-web, --demo-web-long, --test-codex, --test-web-codex o --run")
+        parser.error("indica un comando: --setup, --demo, --demo-web, --demo-web-long, --test-codex, --test-web-codex, --run, --sessions, --status ID o --resume ID")
     if arguments.headless and not (arguments.demo_web or arguments.demo_web_long):
         parser.error("--headless solo se aplica a --demo-web o --demo-web-long")
 
     if arguments.setup:
         return main_setup(arguments.config)
+    if arguments.sessions:
+        return main_list_sessions()
+    if arguments.status:
+        return main_session_status(arguments.status)
 
     config_path = arguments.config or default_config_path(project_root)
     try:
@@ -78,6 +94,8 @@ def main() -> int:
         return main_read_only_web_test(config)
     if arguments.run:
         return main_configured_session(config)
+    if arguments.resume:
+        return main_resume_session(config, arguments.resume)
     if arguments.demo_web or arguments.demo_web_long:
         return asyncio.run(
             run_local_web_demo(

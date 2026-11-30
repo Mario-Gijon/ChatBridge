@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import hashlib
 import ipaddress
 from pathlib import Path
 import time
@@ -197,6 +198,60 @@ class BrowserSupervisor(Supervisor):
         self._browser_disconnected = False
         self._page_crashed = False
         self._unexpected_page = False
+
+    @property
+    def recovery_supported(self) -> bool:
+        """Whether the configured page/profile can identify the same chat after restart."""
+        return self.profile_directory is not None and self._expected_page[1] not in {"", "/"}
+
+    @property
+    def recovery_identity(self) -> str:
+        """A non-reversible page identity; raw URL paths are not written to session state."""
+        material = f"{self._expected_page[0]}{self._expected_page[1]}"
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+    async def recovery_history_hashes(self) -> list[str]:
+        """Return hashes of consumed assistant IDs, never text or unconsumed messages."""
+        self._check_connected()
+        return sorted(
+            hashlib.sha256(value.encode("utf-8")).hexdigest()
+            for value in self._seen_message_ids
+        )
+
+    async def reconcile_recovery(
+        self,
+        *,
+        identity: str,
+        history_hashes: list[str],
+        allow_new_messages: bool,
+    ) -> None:
+        """Verify same configured chat and restore the known history boundary."""
+        await self.start()
+        self._check_connected()
+        if not self.recovery_supported:
+            raise BrowserAuthorizationError(
+                "La recuperación automática requiere un perfil dedicado y una URL específica de conversación"
+            )
+        if identity != self.recovery_identity:
+            raise BrowserAuthorizationError("La identidad de la conversación del supervisor cambió")
+        expected = set(history_hashes)
+        if any(not isinstance(value, str) or len(value) != 64 for value in history_hashes):
+            raise BrowserAuthorizationError("La instantánea privada del historial no es válida")
+        messages = self._page.locator(self.selectors.assistant_messages)
+        snapshot = await self._message_signature(messages)
+        current_hash_to_id = {
+            hashlib.sha256(value.encode("utf-8")).hexdigest(): value for value in snapshot
+        }
+        current = set(current_hash_to_id)
+        if not expected.issubset(current) or (not allow_new_messages and current != expected):
+            raise BrowserAuthorizationError(
+                "El historial del supervisor cambió de forma que no permite reanudar sin riesgo"
+            )
+        self._seen_message_ids = {
+            message_id
+            for history_hash, message_id in current_hash_to_id.items()
+            if history_hash in expected
+        }
 
     async def __aenter__(self) -> BrowserSupervisor:
         await self.start()

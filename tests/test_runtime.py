@@ -1,7 +1,9 @@
 import asyncio
 from contextlib import redirect_stderr, redirect_stdout
+import json
 from pathlib import Path
 import io
+import os
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -12,7 +14,13 @@ from chatbridge.config import ChatBridgeConfig
 from chatbridge.browser import BrowserTimeoutError
 from chatbridge.integration import run_read_only_web_test
 from chatbridge.mock import MockSupervisor
-from chatbridge.runtime import main_configured_session, run_configured_session
+from chatbridge.runtime import (
+    codex_thread_runtime_status,
+    main_configured_session,
+    main_resume_session,
+    run_configured_session,
+)
+from chatbridge.persistence import SessionStore, configuration_fingerprint
 
 
 def config() -> ChatBridgeConfig:
@@ -21,6 +29,32 @@ def config() -> ChatBridgeConfig:
 
 
 class RuntimeAuthorizationTests(unittest.TestCase):
+    def test_codex_status_probe_uses_official_read_only_thread_list_without_turns(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake = root / "codex"
+            capture = root / "requests.json"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "requests = [json.loads(line) for line in sys.stdin if line.strip()]\n"
+                "with open(os.environ['STATUS_REQUEST_CAPTURE'], 'w') as stream: json.dump(requests, stream)\n"
+                "for request in requests:\n"
+                "  if request.get('id') == 0: print(json.dumps({'id': 0, 'result': {}}), flush=True)\n"
+                "  if request.get('id') == 1: print(json.dumps({'id': 1, 'result': {'data': [{'id': 'target-thread', 'status': {'type': 'active'}, 'preview': 'PRIVATE_THREAD_TEXT'}]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            with patch.dict(os.environ, {"STATUS_REQUEST_CAPTURE": str(capture)}):
+                status = codex_thread_runtime_status(str(fake), "target-thread", Path.cwd())
+            self.assertEqual(status, "active")
+            requests = json.loads(capture.read_text(encoding="utf-8"))
+            listing = next(request for request in requests if request.get("method") == "thread/list")
+            self.assertEqual(listing["params"]["includedThreadIds"], ["target-thread"])
+            self.assertTrue(listing["params"]["useStateDbOnly"])
+            self.assertNotIn("includeTurns", listing["params"])
+            self.assertNotIn("PRIVATE_THREAD_TEXT", status)
+
     def test_browser_start_failure_is_reported_without_a_traceback(self):
         from dataclasses import replace
 
@@ -77,6 +111,57 @@ class RuntimeAuthorizationTests(unittest.TestCase):
         self.assertIn("Codex: modelo test-model; razonamiento high", preview.getvalue())
         self.assertIn("Conversación Codex: iniciar un hilo nuevo", preview.getvalue())
         self.assertIn("Límite de intercambios: sin límite", preview.getvalue())
+
+    def test_resume_refuses_unknown_codex_execution_without_retry_or_status_guess(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.dict(os.environ, {"XDG_STATE_HOME": temporary}):
+                store = SessionStore()
+                session_id = store.create({
+                    "phase": "codex_running",
+                    "working_directory": str(Path.cwd()),
+                    "authorized_repositories": [str(Path.cwd())],
+                    "codex_work_started": True,
+                    "codex_conversation_id": "known-thread",
+                })
+                error = io.StringIO()
+                with (
+                    patch("chatbridge.runtime.shutil.which", return_value="/usr/bin/codex") as which,
+                    patch("chatbridge.runtime.codex_thread_runtime_status", return_value="active") as status,
+                    redirect_stderr(error),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    result = main_resume_session(config(), session_id)
+        self.assertEqual(result, 2)
+        which.assert_called_once_with("codex")
+        status.assert_called_once_with("/usr/bin/codex", "known-thread", Path.cwd())
+        self.assertIn("revisa Codex y el supervisor manualmente", error.getvalue())
+
+    def test_resume_rejects_configuration_or_model_change_before_confirmation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.dict(os.environ, {"XDG_STATE_HOME": temporary}):
+                store = SessionStore()
+                test_config = config()
+                fingerprint = configuration_fingerprint(
+                    test_config,
+                    effective_model="test-model",
+                    effective_reasoning="high",
+                )
+                session_id = store.create({
+                    "configuration_fingerprint": fingerprint,
+                    "phase": "waiting_supervisor",
+                    "working_directory": str(Path.cwd()),
+                    "authorized_repositories": [str(Path.cwd())],
+                })
+                error = io.StringIO()
+                with (
+                    patch("chatbridge.runtime.effective_cli_settings", return_value=("different-model", "high")),
+                    patch("chatbridge.runtime.shutil.which") as which,
+                    redirect_stderr(error),
+                ):
+                    result = main_resume_session(test_config, session_id)
+        self.assertEqual(result, 2)
+        which.assert_not_called()
+        self.assertIn("cambió el proyecto, la configuración, el modelo o el razonamiento", error.getvalue())
 
     def test_web_codex_refuses_noninteractive_use_before_codex_lookup(self):
         with patch("chatbridge.integration.sys.stdin", SimpleNamespace(isatty=lambda: False)):

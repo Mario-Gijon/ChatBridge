@@ -29,6 +29,8 @@ auth.json
 state/
 logs/
 sessions/
+*.pending.json
+chatbridge-state/
 run/
 runs/
 traces/

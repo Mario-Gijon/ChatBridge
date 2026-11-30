@@ -108,6 +108,39 @@ kill -TERM <pid>  # finalización segura
 
 Una pausa conserva la ventana del navegador abierta. Puedes cambiar de workspace manualmente mientras el proceso sigue esperando o recibe eventos; el ciclo no usa el workspace activo como señal de progreso. `PROJECT_FINISHED` es terminal y no dispara otro prompt. El fin del ciclo tampoco cierra por sí solo la ventana visible: pulsa Enter cuando quieras cerrarla. El API `BrowserSupervisor.close()` realiza el cierre explícito.
 
+## Consultar y recuperar sesiones
+
+Las ejecuciones de `--run` crean un ID de sesión local y lo muestran en terminal. El estado se guarda en `$XDG_STATE_HOME/chatbridge/sessions/` o, si no está definido, en `~/.local/state/chatbridge/sessions/`. ChatBridge crea directorios con permisos `0700` y archivos con `0600`; el estado nunca se escribe en el proyecto. El formato es JSON, con escrituras atómicas y un número de versión.
+
+```bash
+python -m chatbridge --sessions
+python -m chatbridge --status ID
+python -m chatbridge --resume ID
+```
+
+`--status` enseña la fase, el hilo de Codex, el progreso, el tipo de operación pendiente y la ruta privada de su archivo, pero no muestra el prompt ni la respuesta. Los contenidos completos solo se conservan cuando hacen falta para continuar una operación segura: un prompt recibido antes de Codex, una respuesta completa antes de entregarla o un informe de cierre antes de enviarlo. Después de que `send()` retorna, ChatBridge conserva la respuesta ordinaria hasta recibir el siguiente mensaje del supervisor; ese mensaje confirma que el ciclo externo avanzó. Si el proceso se interrumpe antes, `--resume` espera la respuesta y no reenvía el contenido. Si no llega ninguna, el archivo queda para inspección humana. La identidad web y los IDs de mensajes se comparan mediante huellas; no se guardan cookies, tokens, perfiles ni eventos JSONL.
+
+`--resume ID` vuelve a cargar la configuración normal (o la indicada con `--config`), compara su huella con la sesión guardada y solicita una confirmación literal de modelo y razonamiento. No toma el último hilo global de Codex. No vuelve a aplicar el modo de inicio si ya quedó marcado como ejecutado. Para el navegador exige un perfil dedicado persistente, una URL que identifique la conversación y que la instantánea de IDs del historial anterior siga presente. Si espera una respuesta, puede aceptar una sola respuesta nueva; si hay mensajes múltiples, mensajes anteriores desaparecidos o cambia la identidad, se detiene sin enviar ni ejecutar.
+
+Fases y decisión de recuperación:
+
+| Fase guardada | Acción de `--resume` |
+| --- | --- |
+| Inicio todavía no aplicado | Puede continuar la política configurada una vez, tras validar la configuración. |
+| Prompt completo recibido o seleccionado y aún no ejecutado | Reutiliza el archivo privado del prompt y el hilo explícito si ya existe. |
+| Codex con ejecución o resultado desconocidos | Se detiene para que la persona compruebe el hilo existente; nunca repite el prompt. |
+| Respuesta completa pendiente de entrega | Reconciliará la conversación y entregará la respuesta guardada sin volver a llamar a Codex. |
+| Respuesta enviada, esperando confirmación del supervisor | Conserva la respuesta, espera una nueva respuesta y nunca vuelve a enviarla automáticamente. |
+| Envío al supervisor incierto | Se detiene para inspección manual y no reenvía. |
+| Esperando al supervisor o en pausa | Comprueba la conversación y el historial antes de continuar. |
+| Informe de cierre listo, sin envío iniciado | Puede entregar el informe guardado una vez; no vuelve a pedirlo a Codex. |
+| Instrucción de cierre en curso o envío del informe incierto | Se detiene para revisión humana y no repite la instrucción ni el envío. |
+| Sesión finalizada | No se puede reanudar. |
+
+Cuando detecta una interrupción durante Codex y tiene el ID explícito del hilo, `--resume` consulta el estado de ese hilo mediante el `thread/list` local de `codex app-server`, limitado a ese ID y a metadatos indexados (`useStateDbOnly`); no solicita turnos ni interpreta el preview. Si Codex lo marca activo, inactivo, no encontrado o no se puede consultar, la recuperación sigue detenida: el estado operativo no prueba si el último encargo acabó y se guardó completo. La persona debe revisar manualmente el hilo guardado; que el PID haya desaparecido tampoco demuestra el resultado. En la validación de este hito, el app-server local no pudo abrir su base SQLite de memoria porque el entorno de ejecución solo permite lectura; el sondeo se registró como no disponible y no se cambió la configuración de Codex. En una interfaz web, el retorno de `send()` confirma la operación DOM, no una confirmación protocolaria del proveedor; el siguiente mensaje sirve como señal de progreso. Si la interrupción ocurre dentro de la llamada de envío, la confirmación queda ambigua y ChatBridge no repite. No promete ejecución exactamente una vez para operaciones externas.
+
+`flock` evita que dos procesos ChatBridge usen la misma sesión o el mismo ID de conversación Codex. No controla Codex u otras aplicaciones iniciadas por separado. Los bloqueos se liberan al terminar el proceso. Las configuraciones, tareas y respuestas privadas que deban conservarse son responsabilidad del usuario; elimina manualmente los archivos locales cuando ya no los necesites.
+
 ## Protocolo del supervisor
 
 Los mensajes son completos antes de interpretarse:
@@ -136,4 +169,4 @@ El envío DOM no genera eventos de teclado/ratón confiables del sistema. Alguna
 python -m unittest discover -v
 ```
 
-Las pruebas automatizadas no consumen cuota de IA. Las de Codex usan un ejecutable falso con eventos progresivos; las de navegador requieren Playwright y Brave/Chromium, y prueban solo una página local. Consulta [ROADMAP.md](../ROADMAP.md), [Hito 04](HITO-04.md), [Hito 05](HITO-05.md), [Hito 05B](HITO-05B.md) y [Hito 06](HITO-06.md), además de los informes de [Hito 00](HITO-00.md), [Hito 01](HITO-01.md), [Hito 02](HITO-02.md) y [Hito 03B](HITO-03B.md).
+Las pruebas automatizadas no consumen cuota de IA. Las de Codex usan un ejecutable falso con eventos progresivos; las de navegador requieren Playwright y Brave/Chromium, y prueban solo una página local. Las pruebas de persistencia simulan reinicios del proceso Python y adaptadores; no conectan proveedores externos. Consulta [ROADMAP.md](../ROADMAP.md), [Hito 04](HITO-04.md), [Hito 05](HITO-05.md), [Hito 05B](HITO-05B.md), [Hito 06](HITO-06.md) y [Hito 07](HITO-07.md), además de los informes de [Hito 00](HITO-00.md), [Hito 01](HITO-01.md), [Hito 02](HITO-02.md) y [Hito 03B](HITO-03B.md).

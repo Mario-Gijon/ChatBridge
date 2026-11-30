@@ -162,6 +162,7 @@ class CodexDeveloper:
         read_only_test: bool = False,
         progress_callback: Callable[[CodexProgressEvent], None] | None = None,
         final_response_callback: Callable[[str], None] | None = None,
+        session_id_callback: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.session_id = session_id
@@ -169,6 +170,7 @@ class CodexDeveloper:
         self.read_only_test = read_only_test
         self.progress_callback = progress_callback
         self.final_response_callback = final_response_callback
+        self.session_id_callback = session_id_callback
         self._in_flight = False
 
     def command_for(self, output_file: Path, working_directory: Path | None = None) -> list[str]:
@@ -244,6 +246,8 @@ class CodexDeveloper:
             def remember_new_thread(thread_id: str) -> None:
                 if requested_session_id is None:
                     self.session_id = thread_id
+                    if self.session_id_callback is not None:
+                        self.session_id_callback(thread_id)
 
             event_stream = _CodexEventStream(
                 working_directory=cwd,
@@ -382,7 +386,10 @@ class _CodexEventStream:
             if self.thread_id is not None or not isinstance(value, str) or not value.strip():
                 raise CodexEventError("Codex emitió un identificador de conversación inválido")
             self.thread_id = value
-            _safe_callback(self.on_thread_id, value)
+            try:
+                self.on_thread_id(value)
+            except Exception as error:
+                raise CodexEventError("No se pudo conservar el identificador de conversación") from error
         elif kind == "turn.started":
             if not self.thread_id or self.turn_started or self.turn_state is not None:
                 raise CodexEventError("Codex emitió un inicio de turno fuera de secuencia")
